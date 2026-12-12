@@ -572,7 +572,8 @@ export function isAllowedPublicStorageUrl(value: string, bucket: string): boolea
   try {
     const parsed = new URL(value);
     if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return false;
-    if (!parsed.hostname.toLowerCase().endsWith(".supabase.co")) return false;
+    const hostname = parsed.hostname.toLowerCase();
+    if (!(hostname.endsWith(".supabase.co") || hostname.endsWith(".supabase.in"))) return false;
     const prefix = `/storage/v1/object/public/${encodeURIComponent(assertBucketName(bucket))}/`;
     if (!parsed.pathname.startsWith(prefix)) return false;
     const remainder = parsed.pathname.slice(prefix.length);

@@ -3,6 +3,7 @@ import { isAllowedUrl } from "../routes/logo-proxy";
 describe("public logo proxy allowlist", () => {
   it("accepts only public tenant-logo objects from Supabase hosts", () => {
     expect(isAllowedUrl("https://project.supabase.co/storage/v1/object/public/tenant-logos/logo.webp")).toBe(true);
+    expect(isAllowedUrl("https://project.supabase.in/storage/v1/object/public/tenant-logos/logo.webp")).toBe(true);
   });
 
   it("rejects private payment and contract buckets", () => {
