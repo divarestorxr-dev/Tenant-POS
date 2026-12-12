@@ -7,7 +7,7 @@
 - `TENANT_POS_STORAGE_DRIVER=local`
 - `TENANT_POS_LOCAL_STORAGE_ROOT=/var/lib/tenant-pos/storage`
 - Host bind mount: `/var/lib/tenant-pos-dev/storage:/var/lib/tenant-pos/storage:rw`
-- Host directory permission: `0700`; bucket directories: `0700`; object and metadata files: `0600`. These permissions do not provide application-level encryption at rest; backup encryption and key custody remain separate operational requirements.
+- Host storage root and bucket directories: `0700`; object and metadata files: `0600`. The isolated API runs as unprivileged UID/GID `1000:1000` with all Linux capabilities dropped and `no-new-privileges`; the host storage root is owned by UID/GID `1000:1000`. These permissions do not provide application-level encryption at rest; backup encryption and key custody remain separate operational requirements.
 - Local driver refuses to start when `NODE_ENV=production` or `APP_ENV` is not exactly `development`.
 - Supabase Storage remains the default when the local driver is not explicitly selected. There is no automatic local fallback in PROD.
 
@@ -23,7 +23,7 @@
 
 ## Persistence and backup
 
-The container root filesystem is read-only. Only the dedicated host bind mount is writable. The storage directory is not inside the source worktree and therefore survives a source checkout/redeploy. Before DEV deployment, create the host directory with root ownership and mode `0700`, then include it in the server backup/restore test. Do not copy payment proofs into Git or expose the host directory through Nginx static file serving.
+The container root filesystem is read-only. Only the dedicated host bind mount is writable. The storage directory is not inside the source worktree and therefore survives a source checkout/redeploy. Before DEV deployment, create the host directory owned by UID/GID `1000:1000` with mode `0700`, then include it in the server backup/restore test. Do not copy payment proofs into Git or expose the host directory through Nginx static file serving.
 
 ## Acceptance gates
 
