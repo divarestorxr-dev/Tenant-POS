@@ -266,6 +266,27 @@ describe("Tenant POS DEV local storage driver", () => {
     expect((await readdir(directory)).filter((name) => name.startsWith("delete-me.pdf.data-") || name === "delete-me.pdf.meta.json")).toEqual([]);
   });
 
+  it("destroys a pooled client when rollback fails after a storage operation error", async () => {
+    const s = await loadStorage();
+    await s.uploadToStorage("payment-proofs", "rollback-seed.pdf", Buffer.from("seed"), "application/pdf", false, { compressImage: false });
+    const { pool } = await import("@workspace/db");
+    const rollbackFailure = new Error("INJECTED_ROLLBACK_FAILURE");
+    const query = vi.fn(async (statement: string) => {
+      if (statement === "ROLLBACK") throw rollbackFailure;
+      return { rows: [] };
+    });
+    const release = vi.fn();
+    const connect = vi.spyOn(pool, "connect").mockResolvedValue({ query, release } as never);
+    try {
+      await expect(s.downloadFromStorage("payment-proofs", "missing-after-lock.pdf"))
+        .rejects.toMatchObject({ code: "ENOENT" });
+      expect(query).toHaveBeenCalledWith("ROLLBACK");
+      expect(release).toHaveBeenCalledWith(rollbackFailure);
+    } finally {
+      connect.mockRestore();
+    }
+  });
+
   it("serializes concurrent read, overwrite, and delete operations without exposing partial generations", async () => {
     const s = await loadStorage();
     const key = "race-read-write-delete.pdf";

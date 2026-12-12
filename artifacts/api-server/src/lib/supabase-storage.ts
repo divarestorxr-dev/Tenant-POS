@@ -136,6 +136,7 @@ async function withLocalObjectLock<T>(bucket: string, filePath: string, operatio
   const client = await pool.connect();
   const lockKey = `tenant-pos-storage:${assertBucketName(bucket)}:${assertObjectPath(filePath)}`;
   let transactionOpen = false;
+  let releaseError: Error | undefined;
   try {
     await client.query("BEGIN");
     transactionOpen = true;
@@ -145,10 +146,20 @@ async function withLocalObjectLock<T>(bucket: string, filePath: string, operatio
     transactionOpen = false;
     return result;
   } catch (error) {
-    if (transactionOpen) await client.query("ROLLBACK").catch(() => undefined);
+    if (transactionOpen) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        // A client with an uncertain transaction state must be destroyed, not
+        // returned to the shared pool where a later request could reuse it.
+        releaseError = rollbackError instanceof Error
+          ? rollbackError
+          : new Error("TENANT_POS_STORAGE_LOCK_ROLLBACK_FAILED");
+      }
+    }
     throw error;
   } finally {
-    client.release();
+    client.release(releaseError);
   }
 }
 
