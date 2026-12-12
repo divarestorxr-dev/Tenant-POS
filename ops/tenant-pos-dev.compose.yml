@@ -16,6 +16,8 @@ services:
       DEPLOY_COMMIT_SHA: "${TENANT_POS_DEV_COMMIT_SHA:?required}"
       APP_ENV: development
       TENANT_POS_BACKGROUND_MODE: on-demand
+      TENANT_POS_STORAGE_DRIVER: local
+      TENANT_POS_LOCAL_STORAGE_ROOT: /var/lib/tenant-pos/storage
       ENABLE_DEV_LOGIN: "false"
       DATABASE_URL: "${TENANT_POS_DEV_DATABASE_URL:?required}"
       SUPABASE_PG_URL_DEV: "${TENANT_POS_DEV_DATABASE_URL:?required}"
@@ -23,6 +25,7 @@ services:
       SESSION_SECRET: "${TENANT_POS_DEV_SESSION_SECRET:?required}"
     volumes:
       - ../:/workspace:ro
+      - /var/lib/tenant-pos-dev/storage:/var/lib/tenant-pos/storage:rw
     tmpfs:
       - /tmp:size=64m,mode=1777
     networks:
