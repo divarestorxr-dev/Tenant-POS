@@ -185,7 +185,7 @@ type FormData = {
 type UploadState =
   | { status: "idle" }
   | { status: "uploading"; progress: number }
-  | { status: "done"; url: string; previewSrc: string; extractedAmount: number | null; confidence: number }
+  | { status: "done"; url: string; previewSrc: string; previewIsImage: boolean; extractedAmount: number | null; confidence: number }
   | { status: "error"; message: string };
 
 const EMPTY_FORM: FormData = {
@@ -316,7 +316,8 @@ export default function PengeluaranOperasional() {
       return;
     }
 
-    const previewSrc = file.type.startsWith("image/") ? URL.createObjectURL(file) : "";
+    const previewSrc = URL.createObjectURL(file);
+    const previewIsImage = file.type.startsWith("image/");
     setUploadState({ status: "uploading", progress: 10 });
 
     const formData = new FormData();
@@ -344,6 +345,7 @@ export default function PengeluaranOperasional() {
         status: "done",
         url: data.url,
         previewSrc,
+        previewIsImage,
         extractedAmount: data.extractedAmount,
         confidence: data.confidence,
       });
@@ -400,7 +402,7 @@ export default function PengeluaranOperasional() {
     // Restore upload state when editing existing receipt
     setUploadState(
       exp.receiptUrl
-        ? { status: "done", url: exp.receiptUrl, previewSrc: exp.receiptUrl, extractedAmount: null, confidence: 0 }
+        ? { status: "done", url: exp.receiptUrl, previewSrc: exp.receiptUrl, previewIsImage: /\.(?:jpe?g|png|webp)(?:$|[?#])/i.test(exp.receiptUrl), extractedAmount: null, confidence: 0 }
         : { status: "idle" }
     );
     setFormOpen(true);
@@ -975,8 +977,8 @@ export default function PengeluaranOperasional() {
               {/* Preview setelah upload berhasil */}
               {uploadState.status === "done" && (
                 <div className="rounded-lg border bg-muted/30 p-3 flex gap-3 items-start">
-                  {uploadState.previewSrc ? (
-                    <a href={uploadState.url} target="_blank" rel="noopener noreferrer">
+                  {uploadState.previewIsImage ? (
+                    <a href={uploadState.previewSrc} target="_blank" rel="noopener noreferrer">
                       <img
                         src={uploadState.previewSrc}
                         alt="Bukti pembayaran"
@@ -1008,7 +1010,7 @@ export default function PengeluaranOperasional() {
                     ) : (
                       <p className="text-xs text-muted-foreground">Nominal tidak terbaca — isi manual di kolom Nominal</p>
                     )}
-                    <a href={uploadState.url} target="_blank" rel="noopener noreferrer"
+                    <a href={uploadState.previewSrc || uploadState.url} target="_blank" rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-xs text-primary hover:underline">
                       Lihat file <ExternalLink className="h-3 w-3" />
                     </a>
