@@ -6,6 +6,7 @@ import { z } from "zod";
 import { logAudit } from "../lib/audit";
 import { requireAnyRole } from "../middlewares/auth";
 import { logger } from "../lib/logger";
+import { getStorageObjectPath, getStoragePrivateUrl } from "../lib/supabase-storage";
 
 const router: IRouter = Router();
 
@@ -22,7 +23,11 @@ const expenseSchema = z.object({
   amount: z.number().positive("Nominal harus lebih dari 0"),
   paymentMethod: z.enum(VALID_METHODS).default("cash"),
   paidAt: z.string().datetime().optional().nullable(),
-  receiptUrl: z.string().url().optional().nullable(),
+  receiptUrl: z.string().max(2048).refine((value) =>
+    /^https:\/\//i.test(value) || /^http:\/\//i.test(value) ||
+    /^\/api\/storage\/private\/expense-receipts\?path=/.test(value),
+    "URL bukti pengeluaran tidak valid",
+  ).optional().nullable(),
   notes: z.string().max(1000).optional().nullable(),
 });
 
@@ -238,9 +243,19 @@ router.get("/operational-expenses", async (req, res) => {
       .limit(limit)
       .offset(offset);
 
+    const safeRows = rows.map((row) => {
+      const receiptPath = row.receiptUrl
+        ? getStorageObjectPath(row.receiptUrl, "expense-receipts")
+        : null;
+      return {
+        ...row,
+        receiptUrl: receiptPath ? getStoragePrivateUrl("expense-receipts", receiptPath) : row.receiptUrl,
+      };
+    });
+
     res.json({
       success: true,
-      data: rows,
+      data: safeRows,
       summary: {
         totalRecords: countRow?.total ?? 0,
         totalAmount: countRow?.totalAmount ?? "0",

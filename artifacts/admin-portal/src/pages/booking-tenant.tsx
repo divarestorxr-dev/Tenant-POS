@@ -215,12 +215,17 @@ function daysUntil(endDate: string | null | undefined): number | null {
 }
 
 function docFileName(url: string): string {
+  try {
+    const parsed = new URL(url, window.location.origin);
+    const storedPath = parsed.searchParams.get("path");
+    if (storedPath) return storedPath.split("/").pop() ?? "dokumen";
+  } catch { /* fallback for legacy URLs */ }
   const parts = url.split("/");
   return parts[parts.length - 1] ?? "dokumen";
 }
 
 function isLocalUpload(url: string): boolean {
-  return url.startsWith("/uploads/");
+  return url.startsWith("/uploads/") || url.startsWith("/api/storage/private/contract-docs?");
 }
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
@@ -1450,10 +1455,10 @@ export default function BookingTenant() {
                     <div className="flex flex-col gap-1">
                       <span className="text-xs text-muted-foreground">atau tempel URL dokumen:</span>
                       <Input
-                        type="url"
+                        type="text"
                         value={form.documentUrl}
                         onChange={(e) => setForm(f => ({ ...f, documentUrl: e.target.value }))}
-                        placeholder="https://drive.google.com/..."
+                        placeholder="URL dokumen atau tautan Drive..."
                         className="text-sm"
                       />
                     </div>

@@ -13,11 +13,13 @@
 
 ## Buckets and access
 
-- `payment-proofs` is private. Upload references are stored as `payment-proofs/<object-path>` and are read only through the existing authenticated/tenant-scoped proof routes.
+- `payment-proofs` is private. Upload references are stored as `payment-proofs/<object-path>` and are read only through the existing authenticated/tenant/site-scoped proof routes. The proof handlers also understand private `expense-receipts` references for the POS manual-payment flow.
+- `contract-docs` and `expense-receipts` are private. They are exposed only through `/api/storage/private/:bucket?path=...`, which checks a matching booking/expense database reference and the active site before reading. Booking and expense list/detail APIs rewrite legacy Supabase URLs to the authenticated route when using Supabase; the local DEV deployment stores the same-origin private route directly.
+- Tenant logo proxy is restricted to public `tenant-logos` objects only. It never attaches a service-role credential, rejects redirects, validates image MIME, and enforces a 5 MiB streaming limit. Local DEV logo URLs are read through the same public bucket helper.
 - Public buckets (for example tenant logos) are served only through `/api/storage/public/:bucket?path=...`. The endpoint checks both bucket and object metadata before streaming.
 - Bucket privacy is fixed at creation. A private bucket cannot be promoted to public through the API.
 - The helper rejects path traversal, backslashes, reserved metadata filenames, hidden metadata paths and symlinked path components. Public reads are strictly read-only: they cannot create or chmod the storage root, initialize buckets, or change bucket policy. Bucket policy metadata is atomically published (safe for concurrent first uploads).
-- Each object is written as a unique immutable data generation; a single atomic mode-0600 sidecar rename publishes the generation pointer together with content type/privacy metadata. Temporary names are independent of user filenames to stay below filesystem component limits. Readers resolve the data generation through that sidecar, avoiding split object/metadata commits. Superseded generations are retained so in-flight readers are not raced by cleanup; offline garbage collection requires a defined reader/backup grace period.
+- Each object is written as a unique immutable data generation; a single atomic mode-0600 sidecar rename publishes the generation pointer together with content type/privacy metadata. Temporary names are independent of user filenames to stay below filesystem component limits, and temporary files are cleaned on failed writes. Readers, uploads and deletes take a PostgreSQL transaction-scoped advisory lock per bucket/object key, serializing operations across API processes. Superseded generations are retained so in-flight readers are not raced by cleanup; offline garbage collection requires a defined reader/backup grace period. Directory fsync is attempted after publication/deletion; unsupported fsync emits a warning and remains a durability/backup acceptance consideration.
 
 ## Persistence and backup
 
@@ -25,8 +27,8 @@ The container root filesystem is read-only. Only the dedicated host bind mount i
 
 ## Acceptance gates
 
-1. Unit tests prove private/public bucket semantics, path traversal refusal, symlink refusal, permissions, and production fail-closed behavior.
-2. Disposable DEV smoke test uploads a synthetic PDF to `payment-proofs`, verifies authenticated backend read and public endpoint denial, restarts the DEV container and verifies the object persists.
+1. Unit tests prove private/public bucket semantics, path traversal refusal, symlink and permissive-directory refusal, object permissions, atomic generation publication, cross-process lock semantics, private route reference/site authorization, logo proxy allowlisting, tenant membership filtering, and production fail-closed behavior.
+2. Disposable DEV smoke test uploads synthetic files to `payment-proofs`, `contract-docs` and `expense-receipts`; verifies authenticated/site-scoped reads, cross-site and public denial, local logo proxy, and restart persistence.
 3. Public logo test verifies only an explicitly public bucket can be fetched.
 4. Verify backup/restore for the local bucket.
 5. Do not enable this source in the running container until independent review, exact-SHA CI and a separately approved DEV rollout.

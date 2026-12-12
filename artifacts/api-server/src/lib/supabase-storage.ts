@@ -3,6 +3,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { pool } from "@workspace/db";
 import { logger } from "./logger";
 import { compressImageForStorage } from "./image-compression";
 
@@ -131,20 +132,54 @@ async function assertRealDirectory(directory: string): Promise<void> {
   await fs.chmod(directory, 0o700);
 }
 
+async function withLocalObjectLock<T>(bucket: string, filePath: string, operation: () => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  const lockKey = `tenant-pos-storage:${assertBucketName(bucket)}:${assertObjectPath(filePath)}`;
+  let transactionOpen = false;
+  try {
+    await client.query("BEGIN");
+    transactionOpen = true;
+    await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [lockKey]);
+    const result = await operation();
+    await client.query("COMMIT");
+    transactionOpen = false;
+    return result;
+  } catch (error) {
+    if (transactionOpen) await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function syncDirectoryBestEffort(directory: string): Promise<void> {
+  let handle: Awaited<ReturnType<typeof fs.open>> | null = null;
+  try {
+    handle = await fs.open(directory, "r");
+    await handle.sync();
+  } catch (error) {
+    process.emitWarning(`TENANT_POS_STORAGE_DIRECTORY_FSYNC_UNCONFIRMED:${directory}:${error instanceof Error ? error.message : "unknown"}`);
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 async function createAtomicFile(filePath: string, buffer: Buffer): Promise<void> {
   const tempPath = path.join(path.dirname(filePath), `.tmp-${randomUUID()}`);
-  const handle = await fs.open(tempPath, "wx", 0o600);
   try {
-    await handle.writeFile(buffer);
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
+    const handle = await fs.open(tempPath, "wx", 0o600);
+    try {
+      await handle.writeFile(buffer);
+      await handle.chmod(0o600);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     // Hard-link publication is atomic and does not overwrite an existing bucket policy.
     await fs.link(tempPath, filePath);
+    await syncDirectoryBestEffort(path.dirname(filePath));
   } finally {
-    await fs.rm(tempPath, { force: true });
+    await fs.rm(tempPath, { force: true }).catch(() => undefined);
   }
 }
 
@@ -166,6 +201,7 @@ async function getLocalBucketDirectory(
     if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) {
       throw new Error("STORAGE_DIRECTORY_SYMLINK_REFUSED");
     }
+    if ((directoryStat.mode & 0o077) !== 0) throw new Error("STORAGE_DIRECTORY_PERMISSION_INVALID");
   }
 
   const bucketMetadataPath = path.join(directory, ".bucket.json");
@@ -220,6 +256,7 @@ async function getLocalObjectPath(
     else {
       const stat = await fs.lstat(parent);
       if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("STORAGE_DIRECTORY_SYMLINK_REFUSED");
+      if ((stat.mode & 0o077) !== 0) throw new Error("STORAGE_DIRECTORY_PERMISSION_INVALID");
     }
   }
   const objectPath = path.join(bucketDirectory, ...segments);
@@ -237,19 +274,21 @@ async function getLocalObjectPath(
 
 async function writeAtomic(filePath: string, buffer: Buffer): Promise<void> {
   const tempPath = path.join(path.dirname(filePath), `.tmp-${randomUUID()}`);
-  const handle = await fs.open(tempPath, "wx", 0o600);
+  let published = false;
   try {
-    await handle.writeFile(buffer);
-    await handle.chmod(0o600);
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
+    const handle = await fs.open(tempPath, "wx", 0o600);
+    try {
+      await handle.writeFile(buffer);
+      await handle.chmod(0o600);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     await fs.rename(tempPath, filePath);
-  } catch (error) {
-    await fs.rm(tempPath, { force: true });
-    throw error;
+    published = true;
+    await syncDirectoryBestEffort(path.dirname(filePath));
+  } finally {
+    if (!published) await fs.rm(tempPath, { force: true }).catch(() => undefined);
   }
 }
 
@@ -267,27 +306,30 @@ async function readLocalObject(
   filePath: string,
   requirePublic: boolean,
 ): Promise<{ buffer: Buffer; contentType: string }> {
-  const safe = await getLocalObjectPath(bucket, filePath, requirePublic ? true : undefined);
-  const metadataStat = await fs.lstat(safe.metadataPath);
-  if (!metadataStat.isFile() || metadataStat.isSymbolicLink() || (metadataStat.mode & 0o077) !== 0) {
-    throw new Error("STORAGE_OBJECT_TYPE_INVALID");
-  }
-  const metadata = JSON.parse(await fs.readFile(safe.metadataPath, "utf8")) as {
-    version: number;
-    contentType: string;
-    isPublic: boolean;
-    dataFile: string;
-  };
-  if (metadata.version !== 1 || typeof metadata.contentType !== "string" || typeof metadata.isPublic !== "boolean") {
-    throw new Error("STORAGE_OBJECT_METADATA_INVALID");
-  }
-  if (requirePublic && !metadata.isPublic) throw new Error("STORAGE_OBJECT_PRIVATE");
-  const dataPath = assertGenerationFilename(safe.objectPath, metadata.dataFile);
-  const objectStat = await fs.lstat(dataPath);
-  if (!objectStat.isFile() || objectStat.isSymbolicLink()) throw new Error("STORAGE_OBJECT_TYPE_INVALID");
-  if ((objectStat.mode & 0o077) !== 0) throw new Error("STORAGE_OBJECT_PERMISSION_INVALID");
-  const buffer = await fs.readFile(dataPath);
-  return { buffer, contentType: metadata.contentType };
+  return withLocalObjectLock(bucket, filePath, async () => {
+    const safe = await getLocalObjectPath(bucket, filePath, requirePublic ? true : undefined);
+    const metadataStat = await fs.lstat(safe.metadataPath);
+    if (!metadataStat.isFile() || metadataStat.isSymbolicLink() || (metadataStat.mode & 0o077) !== 0) {
+      throw new Error("STORAGE_OBJECT_TYPE_INVALID");
+    }
+    const metadata = JSON.parse(await fs.readFile(safe.metadataPath, "utf8")) as {
+      version: number;
+      contentType: string;
+      isPublic: boolean;
+      dataFile: string;
+    };
+    if (metadata.version !== 1 || typeof metadata.contentType !== "string" || typeof metadata.isPublic !== "boolean") {
+      throw new Error("STORAGE_OBJECT_METADATA_INVALID");
+    }
+    if (requirePublic && !metadata.isPublic) throw new Error("STORAGE_OBJECT_PRIVATE");
+    if (!requirePublic && metadata.isPublic) throw new Error("STORAGE_OBJECT_PUBLIC_ROUTE_REQUIRED");
+    const dataPath = assertGenerationFilename(safe.objectPath, metadata.dataFile);
+    const objectStat = await fs.lstat(dataPath);
+    if (!objectStat.isFile() || objectStat.isSymbolicLink()) throw new Error("STORAGE_OBJECT_TYPE_INVALID");
+    if ((objectStat.mode & 0o077) !== 0) throw new Error("STORAGE_OBJECT_PERMISSION_INVALID");
+    const buffer = await fs.readFile(dataPath);
+    return { buffer, contentType: metadata.contentType };
+  });
 }
 
 // ─── Supabase Storage client ──────────────────────────────────────────────────
@@ -367,29 +409,29 @@ export async function uploadToStorage(
 
   if (useLocalStorage) {
     if (prepared.buffer.byteLength > localStorageMaxBytes) throw new Error("STORAGE_FILE_TOO_LARGE");
-    const safe = await getLocalObjectPath(bucket, filename, isPublic, true);
-    const dataFile = `${path.basename(safe.objectPath)}.data-${randomUUID()}`;
-    const dataPath = path.join(path.dirname(safe.objectPath), dataFile);
-    await writeAtomic(dataPath, prepared.buffer);
-    const metadata = Buffer.from(JSON.stringify({
-      version: 1,
-      contentType: prepared.contentType,
-      isPublic,
-      dataFile,
-      storedAt: new Date().toISOString(),
-    }));
-    try {
-      // One atomic sidecar rename publishes the complete immutable data generation + metadata.
-      await writeAtomic(safe.metadataPath, metadata);
-    } catch (error) {
-      await fs.rm(dataPath, { force: true });
-      throw error;
-    }
-    // Keep superseded generations for in-flight readers. Offline GC may remove
-    // unreferenced generations only after the configured reader/backup grace period.
-    return isPublic
-      ? getStoragePublicUrl(bucket, filename)
-      : `${assertBucketName(bucket)}/${assertObjectPath(filename)}`;
+    return withLocalObjectLock(bucket, filename, async () => {
+      const safe = await getLocalObjectPath(bucket, filename, isPublic, true);
+      const dataFile = `${path.basename(safe.objectPath)}.data-${randomUUID()}`;
+      const dataPath = path.join(path.dirname(safe.objectPath), dataFile);
+      await writeAtomic(dataPath, prepared.buffer);
+      const metadata = Buffer.from(JSON.stringify({
+        version: 1,
+        contentType: prepared.contentType,
+        isPublic,
+        dataFile,
+        storedAt: new Date().toISOString(),
+      }));
+      try {
+        await writeAtomic(safe.metadataPath, metadata);
+      } catch (error) {
+        await fs.rm(dataPath, { force: true });
+        throw error;
+      }
+      // Superseded generations are retained until offline GC after a reader/backup grace period.
+      return isPublic
+        ? getStoragePublicUrl(bucket, filename)
+        : `${assertBucketName(bucket)}/${assertObjectPath(filename)}`;
+    });
   }
 
   const client = await getClient();
@@ -400,51 +442,54 @@ export async function uploadToStorage(
     upsert: true,
   });
   if (error) throw new Error(`Upload ke Supabase Storage gagal: ${error.message}`);
+  if (!isPublic) return `${assertBucketName(bucket)}/${assertObjectPath(data.path)}`;
   const { data: urlData } = client.from(bucket).getPublicUrl(data.path);
   return urlData.publicUrl;
 }
 
 export async function deleteFromStorage(bucket: string, filePath: string): Promise<void> {
   if (useLocalStorage) {
-    assertBucketName(bucket);
-    const safeFilePath = assertObjectPath(filePath);
-    let safe: Awaited<ReturnType<typeof getLocalObjectPath>>;
-    try {
-      safe = await getLocalObjectPath(bucket, safeFilePath);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      const message = error instanceof Error ? error.message : "";
-      if (code === "ENOENT" || message === "STORAGE_BUCKET_NOT_INITIALIZED" || message === "TENANT_POS_LOCAL_STORAGE_ROOT_NOT_INITIALIZED") return;
-      throw error;
-    }
-
-    let metadataStat: Awaited<ReturnType<typeof fs.lstat>> | null = null;
-    try {
-      metadataStat = await fs.lstat(safe.metadataPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    if (metadataStat) {
-      if (!metadataStat.isFile() || metadataStat.isSymbolicLink() || (metadataStat.mode & 0o077) !== 0) {
-        throw new Error("STORAGE_OBJECT_METADATA_INVALID");
+    return withLocalObjectLock(bucket, filePath, async () => {
+      assertBucketName(bucket);
+      const safeFilePath = assertObjectPath(filePath);
+      let safe: Awaited<ReturnType<typeof getLocalObjectPath>>;
+      try {
+        safe = await getLocalObjectPath(bucket, safeFilePath);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const message = error instanceof Error ? error.message : "";
+        if (code === "ENOENT" || message === "STORAGE_BUCKET_NOT_INITIALIZED" || message === "TENANT_POS_LOCAL_STORAGE_ROOT_NOT_INITIALIZED") return;
+        throw error;
       }
-      const metadata = await fs.readFile(safe.metadataPath, "utf8").then((raw) => JSON.parse(raw) as { dataFile?: unknown });
-      assertGenerationFilename(safe.objectPath, metadata.dataFile);
-    }
 
-    // Remove the logical pointer first. Repeated deletion is a successful no-op.
-    await fs.rm(safe.metadataPath, { force: true });
-    const base = path.basename(safe.objectPath);
-    const escapedBase = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const generationPattern = new RegExp(`^${escapedBase}\\.data-[0-9a-f-]{36}$`);
-    for (const entry of await fs.readdir(path.dirname(safe.objectPath))) {
-      if (!generationPattern.test(entry)) continue;
-      const generationPath = path.join(path.dirname(safe.objectPath), entry);
-      const stat = await fs.lstat(generationPath);
-      if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("STORAGE_OBJECT_TYPE_INVALID");
-      await fs.rm(generationPath, { force: true });
-    }
-    return;
+      let metadataStat: Awaited<ReturnType<typeof fs.lstat>> | null = null;
+      try {
+        metadataStat = await fs.lstat(safe.metadataPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      if (metadataStat) {
+        if (!metadataStat.isFile() || metadataStat.isSymbolicLink() || (metadataStat.mode & 0o077) !== 0) {
+          throw new Error("STORAGE_OBJECT_METADATA_INVALID");
+        }
+        const metadata = await fs.readFile(safe.metadataPath, "utf8").then((raw) => JSON.parse(raw) as { dataFile?: unknown });
+        assertGenerationFilename(safe.objectPath, metadata.dataFile);
+      }
+
+      // Remove the logical pointer first. The advisory lock serializes reads/writes/deletes across API processes.
+      await fs.rm(safe.metadataPath, { force: true });
+      const base = path.basename(safe.objectPath);
+      const escapedBase = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const generationPattern = new RegExp(`^${escapedBase}\\.data-[0-9a-f-]{36}$`);
+      for (const entry of await fs.readdir(path.dirname(safe.objectPath))) {
+        if (!generationPattern.test(entry)) continue;
+        const generationPath = path.join(path.dirname(safe.objectPath), entry);
+        const stat = await fs.lstat(generationPath);
+        if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("STORAGE_OBJECT_TYPE_INVALID");
+        await fs.rm(generationPath, { force: true });
+      }
+      await syncDirectoryBestEffort(path.dirname(safe.objectPath));
+    });
   }
   if (!useSupabase) return;
   const client = await getClient();
@@ -489,6 +534,48 @@ export function getStoragePublicUrl(bucket: string, filePath: string): string {
   return data.publicUrl;
 }
 
+export function getStoragePrivateUrl(bucket: string, filePath: string): string {
+  const safeBucket = assertBucketName(bucket);
+  const safePath = assertObjectPath(filePath);
+  return `/api/storage/private/${encodeURIComponent(safeBucket)}?path=${encodeURIComponent(safePath)}`;
+}
+
+export function isAllowedLocalPublicStorageUrl(value: string, bucket: string): boolean {
+  if (!useLocalStorage || !value.startsWith("/") || value.startsWith("//")) return false;
+  try {
+    const parsed = new URL(value, "https://tenant-pos.local");
+    if (parsed.origin !== "https://tenant-pos.local") return false;
+    if (parsed.pathname !== `/api/storage/public/${encodeURIComponent(assertBucketName(bucket))}`) return false;
+    if (parsed.searchParams.size !== 1) return false;
+    const objectPath = parsed.searchParams.get("path");
+    if (!objectPath) return false;
+    assertObjectPath(objectPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isAllowedPublicStorageUrl(value: string, bucket: string): boolean {
+  if (isAllowedLocalPublicStorageUrl(value, bucket)) return true;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || parsed.search || parsed.hash) return false;
+    if (!parsed.hostname.toLowerCase().endsWith(".supabase.co")) return false;
+    const prefix = `/storage/v1/object/public/${encodeURIComponent(assertBucketName(bucket))}/`;
+    if (!parsed.pathname.startsWith(prefix)) return false;
+    const remainder = parsed.pathname.slice(prefix.length);
+    if (!remainder) return false;
+    return remainder.split("/").every((segment) => {
+      let decoded: string;
+      try { decoded = decodeURIComponent(segment); } catch { return false; }
+      return !!decoded && decoded !== "." && decoded !== ".." && !decoded.includes("/") && !decoded.includes("\\");
+    });
+  } catch {
+    return false;
+  }
+}
+
 export function getPaymentProofBucket(): string {
   const configuredBucket = process.env["SUPABASE_STORAGE_BUCKET"]?.trim();
   return configuredBucket && !/^https?:\/\//i.test(configuredBucket)
@@ -506,6 +593,17 @@ export function getStorageObjectPath(storedUrl: string, expectedBucket: string):
     if (!decoded || decoded.includes("..") || decoded.includes("\\")) return null;
     return decoded;
   };
+  if (value.startsWith("/") && !value.startsWith("//")) {
+    try {
+      const parsed = new URL(value, "https://tenant-pos.local");
+      const expectedRoute = `/api/storage/private/${encodeURIComponent(assertBucketName(expectedBucket))}`;
+      if (parsed.origin !== "https://tenant-pos.local" || parsed.pathname !== expectedRoute || parsed.searchParams.size !== 1) return null;
+      const rawPath = parsed.searchParams.get("path");
+      return rawPath ? normalizePath(rawPath) : null;
+    } catch {
+      return null;
+    }
+  }
   try {
     const parsed = new URL(value);
     const match = parsed.pathname.match(/\/storage\/v1\/object\/(?:public|authenticated|sign)\/([^/]+)\/(.+)$/);

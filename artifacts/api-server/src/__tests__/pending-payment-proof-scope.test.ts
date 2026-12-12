@@ -10,14 +10,17 @@ import {
 } from "./helpers/factory";
 
 let ownerAgent: Awaited<ReturnType<typeof makeAuthAgent>>;
+let adminAgent: Awaited<ReturnType<typeof makeAuthAgent>>;
 let defaultSiteId: number;
 let sportSiteId: number;
 let defaultPaymentId: number;
+let sportPaymentId: number;
 
 beforeAll(async () => {
   defaultSiteId = await getDefaultSiteId();
   sportSiteId = await getSportSiteId();
   ownerAgent = await makeAuthAgent("owner");
+  adminAgent = await makeAuthAgent("admin");
 
   const defaultTenant = await createTestTenant({ siteId: defaultSiteId });
   const sportTenant = await createTestTenant({ siteId: sportSiteId });
@@ -29,11 +32,12 @@ beforeAll(async () => {
     proofUrl: "payment-proofs/default-site-proof.pdf",
     approvalStatus: "pending_review",
   });
-  await createTestPayment(sportTenant.id, sportBooking.id, {
+  const sportPayment = await createTestPayment(sportTenant.id, sportBooking.id, {
     siteId: sportSiteId,
     proofUrl: "payment-proofs/sport-site-proof.pdf",
     approvalStatus: "pending_review",
   });
+  sportPaymentId = sportPayment.id;
   defaultPaymentId = defaultPayment.id;
 });
 
@@ -45,6 +49,21 @@ describe("pending payment proof site scope", () => {
       .get(`/api/pending-payments/${defaultPaymentId}/proof`)
       .set("x-site-id", String(sportSiteId));
     expect(response.status).toBe(404);
+  });
+
+
+  it("denies cross-site approval and rejection for a non-owner site-scoped admin", async () => {
+    const approve = await adminAgent
+      .post(`/api/pending-payments/${sportPaymentId}/approve`)
+      .set("x-site-id", String(defaultSiteId))
+      .send({});
+    expect(approve.status).toBe(404);
+
+    const reject = await adminAgent
+      .post(`/api/pending-payments/${sportPaymentId}/reject`)
+      .set("x-site-id", String(defaultSiteId))
+      .send({ reason: "test cross-site denial" });
+    expect(reject.status).toBe(404);
   });
 
   it("resolves the proof only in its owning site context", async () => {

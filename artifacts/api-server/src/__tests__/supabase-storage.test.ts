@@ -55,6 +55,19 @@ describe("Tenant POS DEV local storage driver", () => {
     expect(metaStat.mode & 0o777).toBe(0o600);
   });
 
+  it("returns private objects as non-public references and round-trips authenticated route URLs", async () => {
+    const s = await loadStorage();
+    const ref = await s.uploadToStorage("contract-docs", "contracts/lease-001.pdf", Buffer.from("PDF"), "application/pdf", false, { compressImage: false });
+    expect(ref).toBe("contract-docs/contracts/lease-001.pdf");
+    const privateUrl = s.getStoragePrivateUrl("contract-docs", "contracts/lease-001.pdf");
+    expect(privateUrl).toBe("/api/storage/private/contract-docs?path=contracts%2Flease-001.pdf");
+    expect(s.getStorageObjectPath(privateUrl, "contract-docs")).toBe("contracts/lease-001.pdf");
+    expect(s.getStorageObjectPath(privateUrl, "expense-receipts")).toBeNull();
+    expect(s.getStorageObjectPath("https://project.supabase.co/storage/v1/object/public/contract-docs/contracts/legacy.pdf", "contract-docs")).toBe("contracts/legacy.pdf");
+    expect(s.isAllowedPublicStorageUrl("/api/storage/public/tenant-logos?path=logo.webp", "tenant-logos")).toBe(true);
+    expect(s.isAllowedPublicStorageUrl("/api/storage/public/payment-proofs?path=proof.pdf", "tenant-logos")).toBe(false);
+  });
+
   it("serves public objects only through the same-origin public-storage route", async () => {
     const s = await loadStorage();
     const url = await s.uploadToStorage("tenant-logos", "logo-001.png", Buffer.from("PNG-QA"), "image/png", true, { compressImage: false });
@@ -62,6 +75,25 @@ describe("Tenant POS DEV local storage driver", () => {
     const file = await s.downloadPublicFromStorage("tenant-logos", "logo-001.png");
     expect(file.buffer.toString()).toBe("PNG-QA");
     expect(file.contentType).toBe("image/png");
+  });
+
+  it("proxies local DEV logos only through the public tenant-logos bucket", async () => {
+    const s = await loadStorage();
+    const url = await s.uploadToStorage("tenant-logos", "logo-proxy-001.png", Buffer.from("PNG-LOGO"), "image/png", true, { compressImage: false });
+    const { default: logoProxyRouter } = await import("../routes/logo-proxy");
+    const app = express();
+    app.use("/api", logoProxyRouter);
+
+    const response = await request(app)
+      .get("/api/logo-proxy")
+      .query({ url });
+    expect(response.status).toBe(200);
+    expect(response.headers["content-type"]).toContain("image/png");
+    expect(Buffer.from(response.body).toString()).toBe("PNG-LOGO");
+
+    const privateUrl = s.getStoragePrivateUrl("payment-proofs", "secret.pdf");
+    const denied = await request(app).get("/api/logo-proxy").query({ url: privateUrl });
+    expect(denied.status).toBe(403);
   });
 
   it("serves public bucket objects over the same-origin route without exposing private buckets", async () => {
@@ -232,6 +264,28 @@ describe("Tenant POS DEV local storage driver", () => {
     await expect(s.deleteFromStorage("payment-proofs", "delete-me.pdf")).resolves.toBeUndefined();
     await expect(s.deleteFromStorage("payment-proofs", "delete-me.pdf")).resolves.toBeUndefined();
     expect((await readdir(directory)).filter((name) => name.startsWith("delete-me.pdf.data-") || name === "delete-me.pdf.meta.json")).toEqual([]);
+  });
+
+  it("serializes concurrent read, overwrite, and delete operations without exposing partial generations", async () => {
+    const s = await loadStorage();
+    const key = "race-read-write-delete.pdf";
+    const allowed = ["generation-a", "generation-b", "generation-c"];
+    await s.uploadToStorage("payment-proofs", key, Buffer.from(allowed[0]!), "application/pdf", false, { compressImage: false });
+    const operations = Array.from({ length: 24 }, (_, index) => {
+      if (index % 4 === 0) return s.deleteFromStorage("payment-proofs", key);
+      if (index % 4 === 1) return s.uploadToStorage("payment-proofs", key, Buffer.from(allowed[(index / 4) % allowed.length | 0]!), "application/pdf", false, { compressImage: false });
+      return s.downloadFromStorage("payment-proofs", key).then((result) => {
+        expect(allowed).toContain(result.buffer.toString());
+        expect(result.contentType).toBe("application/pdf");
+      }).catch((error: Error) => {
+        expect(error.message).toMatch(/ENOENT|STORAGE_BUCKET_NOT_INITIALIZED|STORAGE_OBJECT_METADATA_INVALID/);
+      });
+    });
+    await Promise.all(operations);
+    const directory = path.join(root, "payment-proofs");
+    const { readdir } = await import("node:fs/promises");
+    const entries = await readdir(directory);
+    expect(entries.some((name) => name.startsWith(".tmp-"))).toBe(false);
   });
 
   it("supports the maximum 180-character object basename with short internal temp names", async () => {

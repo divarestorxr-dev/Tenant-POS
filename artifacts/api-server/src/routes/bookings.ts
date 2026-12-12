@@ -13,6 +13,7 @@ import { eq, and, ne, lt, lte, gte, or, sql } from "drizzle-orm";
 import { requireAnyRole } from "../middlewares/auth";
 import { logAudit } from "../lib/audit";
 import { sseBroker } from "../lib/sse-broker";
+import { getStorageObjectPath, getStoragePrivateUrl } from "../lib/supabase-storage";
 import {
   sendBookingConfirmation,
   sendContractActivated,
@@ -91,6 +92,16 @@ const bookingSelect = {
   createdAt: tenantBookingsTable.createdAt,
   updatedAt: tenantBookingsTable.updatedAt,
 } as const;
+
+function withPrivateContractDocument<T extends { documentUrl?: string | null }>(row: T): T {
+  const documentPath = row.documentUrl
+    ? getStorageObjectPath(row.documentUrl, "contract-docs")
+    : null;
+  return {
+    ...row,
+    documentUrl: documentPath ? getStoragePrivateUrl("contract-docs", documentPath) : row.documentUrl,
+  };
+}
 
 function computeContractStatus(row: {
   contractStatus: string | null;
@@ -253,7 +264,7 @@ router.get("/bookings", async (req, res) => {
       .orderBy(tenantBookingsTable.id);
 
     const enriched = rows.map((r) => ({
-      ...r,
+      ...withPrivateContractDocument(r),
       contractStatus: computeContractStatus(r),
     }));
 
@@ -323,7 +334,7 @@ router.post("/bookings", async (req, res) => {
     });
 
     sseBroker.publish("booking_updated", { bookingId: booking.id });
-    res.status(201).json({ ...withTenant, contractStatus: computeContractStatus(withTenant) });
+    res.status(201).json({ ...withPrivateContractDocument(withTenant), contractStatus: computeContractStatus(withTenant) });
 
     // Auto-buat invoice untuk seluruh periode jika kontrak langsung aktif — fire-and-forget
     if (data.contractStatus === "active" && data.startDate && Number(data.rentAmount ?? 0) > 0) {
@@ -427,7 +438,7 @@ router.get("/bookings/:id", async (req, res) => {
       res.status(404).json({ error: "Kontrak tidak ditemukan" });
       return;
     }
-    res.json({ ...row, contractStatus: computeContractStatus(row) });
+    res.json({ ...withPrivateContractDocument(row), contractStatus: computeContractStatus(row) });
   } catch (err) {
     req.log.error(err, "Failed to get booking");
     res.status(500).json({ error: "Gagal mengambil kontrak" });
@@ -506,7 +517,7 @@ router.put("/bookings/:id", async (req, res) => {
     });
 
     sseBroker.publish("booking_updated", { bookingId: id });
-    res.json({ ...withTenant, contractStatus: computeContractStatus(withTenant) });
+    res.json({ ...withPrivateContractDocument(withTenant), contractStatus: computeContractStatus(withTenant) });
 
     // Notifikasi WA saat status kontrak berubah — fire-and-forget
     const newStatus = computeContractStatus(withTenant);
@@ -658,7 +669,7 @@ router.post("/bookings/:id/terminate", requireAnyRole("owner", "admin"), async (
       afterData: { ...before, contractStatus: "terminated", reason },
     });
 
-    res.json({ success: true, booking: updated });
+    res.json({ success: true, booking: withPrivateContractDocument(updated) });
 
     // Notifikasi WA terminasi — fire-and-forget
     if (before) {
