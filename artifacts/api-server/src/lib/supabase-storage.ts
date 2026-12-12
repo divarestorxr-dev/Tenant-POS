@@ -19,6 +19,10 @@ if (requestedDriver !== "supabase" && requestedDriver !== "local") {
 
 const useLocalStorage = localStorageRequested;
 const localStorageRoot = process.env["TENANT_POS_LOCAL_STORAGE_ROOT"]?.trim() ?? "";
+const localStorageMaxBytes = Number(process.env["TENANT_POS_LOCAL_STORAGE_MAX_FILE_BYTES"] ?? 10 * 1024 * 1024);
+if (useLocalStorage && (!Number.isSafeInteger(localStorageMaxBytes) || localStorageMaxBytes < 1 || localStorageMaxBytes > 100 * 1024 * 1024)) {
+  throw new Error("TENANT_POS_LOCAL_STORAGE_MAX_FILE_BYTES_INVALID");
+}
 
 const supabaseUrl = isProduction
   ? (process.env["SUPABASE_URL"] ?? "")
@@ -294,6 +298,7 @@ export async function uploadToStorage(
         });
 
   if (useLocalStorage) {
+    if (prepared.buffer.byteLength > localStorageMaxBytes) throw new Error("STORAGE_FILE_TOO_LARGE");
     const safe = await getLocalObjectPath(bucket, filename, isPublic, true);
     await writeAtomic(safe.objectPath, prepared.buffer);
     const metadata = Buffer.from(JSON.stringify({

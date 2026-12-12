@@ -16,8 +16,13 @@ router.get("/storage/public/:bucket", publicReadRateLimiter, async (req, res) =>
   try {
     const file = await downloadPublicFromStorage(bucket, filePath);
     const safeFilename = filePath.split("/").pop()?.replace(/[^A-Za-z0-9._-]/g, "_") || "file";
-    res.setHeader("Content-Type", file.contentType);
-    res.setHeader("Content-Disposition", `inline; filename="${safeFilename}"`);
+    const declaredMime = file.contentType.split(";", 1)[0].trim().toLowerCase();
+    const safeMime = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(declaredMime)
+      ? declaredMime
+      : "application/octet-stream";
+    const inline = (safeMime.startsWith("image/") && safeMime !== "image/svg+xml") || safeMime === "application/pdf";
+    res.setHeader("Content-Type", safeMime);
+    res.setHeader("Content-Disposition", `${inline ? "inline" : "attachment"}; filename="${safeFilename}"`);
     res.setHeader("Cache-Control", "public, max-age=300");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.send(file.buffer);

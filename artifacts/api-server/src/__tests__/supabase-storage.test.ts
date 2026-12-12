@@ -106,6 +106,13 @@ describe("Tenant POS DEV local storage driver", () => {
     await expect(s.downloadFromStorage("payment-proofs", "mode-check.pdf")).rejects.toThrow("STORAGE_OBJECT_PERMISSION_INVALID");
   });
 
+  it("enforces the 10 MiB Supabase-compatible per-object limit", async () => {
+    const s = await loadStorage();
+    const oversized = Buffer.alloc(10 * 1024 * 1024 + 1, 0x41);
+    await expect(s.uploadToStorage("payment-proofs", "oversized.pdf", oversized, "application/pdf", false, { compressImage: false }))
+      .rejects.toThrow("STORAGE_FILE_TOO_LARGE");
+  });
+
   it("refuses to change a bucket from private to public", async () => {
     const s = await loadStorage();
     await s.uploadToStorage("payment-proofs", "proof.pdf", Buffer.from("x"), "application/pdf", false);
