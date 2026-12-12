@@ -106,6 +106,20 @@ describe("Tenant POS DEV local storage driver", () => {
     await expect(s.downloadFromStorage("payment-proofs", "mode-check.pdf")).rejects.toThrow("STORAGE_OBJECT_PERMISSION_INVALID");
   });
 
+  it("creates nested buckets safely under concurrent first uploads", async () => {
+    const s = await loadStorage();
+    const uploads = await Promise.all(Array.from({ length: 8 }, (_, index) =>
+      s.uploadToStorage("concurrent-proofs", `nested/proof-${index}.pdf`, Buffer.from(`PDF-${index}`), "application/pdf", false, { compressImage: false })
+    ));
+    expect(uploads).toHaveLength(8);
+    const downloads = await Promise.all(Array.from({ length: 8 }, (_, index) =>
+      s.downloadFromStorage("concurrent-proofs", `nested/proof-${index}.pdf`)
+    ));
+    expect(downloads.map((item) => item.buffer.toString()).sort()).toEqual(
+      Array.from({ length: 8 }, (_, index) => `PDF-${index}`).sort(),
+    );
+  });
+
   it("enforces the 10 MiB Supabase-compatible per-object limit", async () => {
     const s = await loadStorage();
     const oversized = Buffer.alloc(10 * 1024 * 1024 + 1, 0x41);

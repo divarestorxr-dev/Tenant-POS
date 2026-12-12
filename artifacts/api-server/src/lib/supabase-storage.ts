@@ -97,13 +97,34 @@ async function assertRealDirectory(directory: string): Promise<void> {
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    await fs.mkdir(directory, { mode: 0o700 });
+    try {
+      await fs.mkdir(directory, { mode: 0o700 });
+    } catch (mkdirError) {
+      if ((mkdirError as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirError;
+    }
     const stat = await fs.lstat(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink()) {
       throw new Error("STORAGE_DIRECTORY_SYMLINK_REFUSED");
     }
   }
   await fs.chmod(directory, 0o700);
+}
+
+async function createAtomicFile(filePath: string, buffer: Buffer): Promise<void> {
+  const tempPath = `${filePath}.tmp-${randomUUID()}`;
+  const handle = await fs.open(tempPath, "wx", 0o600);
+  try {
+    await handle.writeFile(buffer);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    // Hard-link publication is atomic and does not overwrite an existing bucket policy.
+    await fs.link(tempPath, filePath);
+  } finally {
+    await fs.rm(tempPath, { force: true });
+  }
 }
 
 async function getLocalBucketDirectory(bucketName: string, isPublic?: boolean): Promise<string> {
@@ -125,15 +146,13 @@ async function getLocalBucketDirectory(bucketName: string, isPublic?: boolean): 
     if (typeof isPublic !== "boolean") throw new Error("STORAGE_BUCKET_NOT_INITIALIZED");
     metadata = { version: 1, isPublic };
     try {
-      const handle = await fs.open(bucketMetadataPath, "wx", 0o600);
-      try {
-        await handle.writeFile(JSON.stringify(metadata));
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
+      await createAtomicFile(bucketMetadataPath, Buffer.from(JSON.stringify(metadata)));
     } catch (writeError) {
       if ((writeError as NodeJS.ErrnoException).code !== "EEXIST") throw writeError;
+      const existingStat = await fs.lstat(bucketMetadataPath);
+      if (!existingStat.isFile() || existingStat.isSymbolicLink() || (existingStat.mode & 0o077) !== 0) {
+        throw new Error("STORAGE_BUCKET_METADATA_INVALID");
+      }
       metadata = JSON.parse(await fs.readFile(bucketMetadataPath, "utf8")) as { version: number; isPublic: boolean };
     }
   }

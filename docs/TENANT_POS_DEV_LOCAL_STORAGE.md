@@ -16,7 +16,7 @@
 - `payment-proofs` is private. Upload references are stored as `payment-proofs/<object-path>` and are read only through the existing authenticated/tenant-scoped proof routes.
 - Public buckets (for example tenant logos) are served only through `/api/storage/public/:bucket?path=...`. The endpoint checks both bucket and object metadata before streaming.
 - Bucket privacy is fixed at creation. A private bucket cannot be promoted to public through the API.
-- The helper rejects path traversal, backslashes, hidden metadata paths and symlinked directories/files. Uploads use atomic temporary files, and stored content type is recorded in a mode-0600 metadata sidecar.
+- The helper rejects path traversal, backslashes, hidden metadata paths and symlinked directories/files. Bucket policy metadata is atomically published (safe for concurrent first uploads); objects use atomic temporary files, and content type/privacy metadata is recorded in mode-0600 sidecars.
 
 ## Persistence and backup
 
