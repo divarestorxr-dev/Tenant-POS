@@ -31,6 +31,7 @@ describe("Tenant POS DEV local storage driver", () => {
     await rm(root, { recursive: true, force: true });
     delete process.env.TENANT_POS_STORAGE_DRIVER;
     delete process.env.TENANT_POS_LOCAL_STORAGE_ROOT;
+    delete process.env.TENANT_POS_LOCAL_STORAGE_MAX_FILE_BYTES;
     delete process.env.APP_ENV;
     process.env.NODE_ENV = "test";
     vi.resetModules();
@@ -45,8 +46,10 @@ describe("Tenant POS DEV local storage driver", () => {
     expect(object.contentType).toBe("application/pdf");
     await expect(s.downloadPublicFromStorage("payment-proofs", "proof-001.pdf")).rejects.toThrow("STORAGE_BUCKET_PRIVACY_MISMATCH");
     const bucketStat = await lstat(path.join(root, "payment-proofs"));
-    const fileStat = await lstat(path.join(root, "payment-proofs", "proof-001.pdf"));
-    const metaStat = await lstat(path.join(root, "payment-proofs", "proof-001.pdf.meta.json"));
+    const metadataPath = path.join(root, "payment-proofs", "proof-001.pdf.meta.json");
+    const metadata = JSON.parse(await (await import("node:fs/promises")).readFile(metadataPath, "utf8")) as { dataFile: string };
+    const fileStat = await lstat(path.join(root, "payment-proofs", metadata.dataFile));
+    const metaStat = await lstat(metadataPath);
     expect(bucketStat.mode & 0o777).toBe(0o700);
     expect(fileStat.mode & 0o777).toBe(0o600);
     expect(metaStat.mode & 0o777).toBe(0o600);
@@ -100,7 +103,9 @@ describe("Tenant POS DEV local storage driver", () => {
   it("refuses to read an object whose filesystem permissions are broader than private", async () => {
     const s = await loadStorage();
     await s.uploadToStorage("payment-proofs", "mode-check.pdf", Buffer.from("PDF"), "application/pdf", false);
-    const objectPath = path.join(root, "payment-proofs", "mode-check.pdf");
+    const metadataPath = path.join(root, "payment-proofs", "mode-check.pdf.meta.json");
+    const metadata = JSON.parse(await (await import("node:fs/promises")).readFile(metadataPath, "utf8")) as { dataFile: string };
+    const objectPath = path.join(root, "payment-proofs", metadata.dataFile);
     const { chmod } = await import("node:fs/promises");
     await chmod(objectPath, 0o644);
     await expect(s.downloadFromStorage("payment-proofs", "mode-check.pdf")).rejects.toThrow("STORAGE_OBJECT_PERMISSION_INVALID");
@@ -138,6 +143,106 @@ describe("Tenant POS DEV local storage driver", () => {
     process.env.NODE_ENV = "production";
     await expect(loadStorage()).rejects.toThrow("TENANT_POS_LOCAL_STORAGE_IS_DEV_ONLY");
   });
+
+  it("does not create or chmod a missing storage root during public reads", async () => {
+    const missingRoot = path.join(root, "uninitialized-storage");
+    process.env.TENANT_POS_LOCAL_STORAGE_ROOT = missingRoot;
+    const s = await loadStorage();
+    await expect(s.downloadPublicFromStorage("tenant-logos", "missing.png"))
+      .rejects.toThrow("TENANT_POS_LOCAL_STORAGE_ROOT_NOT_INITIALIZED");
+    await expect(lstat(missingRoot)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("creates an initially absent storage root safely under concurrent uploads", async () => {
+    const missingRoot = path.join(root, "race-parent", "storage");
+    process.env.TENANT_POS_LOCAL_STORAGE_ROOT = missingRoot;
+    const s = await loadStorage();
+    await Promise.all(Array.from({ length: 8 }, (_, index) =>
+      s.uploadToStorage("root-race-proofs", `proof-${index}.pdf`, Buffer.from(`PDF-${index}`), "application/pdf", false, { compressImage: false })
+    ));
+    const result = await s.downloadFromStorage("root-race-proofs", "proof-7.pdf");
+    expect(result.buffer.toString()).toBe("PDF-7");
+    expect((await lstat(missingRoot)).mode & 0o777).toBe(0o700);
+  });
+
+  it("does not initialize unknown buckets during unauthenticated public reads", async () => {
+    const s = await loadStorage();
+    await expect(s.downloadPublicFromStorage("payment-proofs", "missing.pdf"))
+      .rejects.toThrow("STORAGE_BUCKET_NOT_INITIALIZED");
+    await expect(lstat(path.join(root, "payment-proofs"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("rejects object names that collide with internal metadata sidecars", async () => {
+    const s = await loadStorage();
+    await expect(s.uploadToStorage("payment-proofs", "proof.pdf.meta.json", Buffer.from("x"), "application/json", false, { compressImage: false }))
+      .rejects.toThrow("STORAGE_OBJECT_PATH_INVALID");
+    await expect(s.uploadToStorage("payment-proofs", "proof.bucket.json", Buffer.from("x"), "application/json", false, { compressImage: false }))
+      .rejects.toThrow("STORAGE_OBJECT_PATH_INVALID");
+  });
+
+  it("publishes same-key content and metadata as one consistent generation", async () => {
+    const s = await loadStorage();
+    const values = Array.from({ length: 8 }, (_, index) => ({
+      body: `generation-${index}`,
+      contentType: index % 2 ? "text/plain" : "application/pdf",
+    }));
+    await Promise.all(values.map((value) => s.uploadToStorage(
+      "payment-proofs", "same-key.pdf", Buffer.from(value.body), value.contentType, false, { compressImage: false },
+    )));
+    const result = await s.downloadFromStorage("payment-proofs", "same-key.pdf");
+    expect(values).toContainEqual({ body: result.buffer.toString(), contentType: result.contentType });
+  });
+
+  it("rejects symlinked storage-root ancestry before creating anything in the target", async () => {
+    const outside = await mkdtemp(path.join(os.tmpdir(), "tenant-pos-root-outside-"));
+    const linkedParent = path.join(root, "linked-parent");
+    try {
+      await symlink(outside, linkedParent);
+      process.env.TENANT_POS_LOCAL_STORAGE_ROOT = path.join(linkedParent, "storage");
+      const s = await loadStorage();
+      await expect(s.uploadToStorage("payment-proofs", "proof.pdf", Buffer.from("x"), "application/pdf", false, { compressImage: false }))
+        .rejects.toThrow("TENANT_POS_LOCAL_STORAGE_ROOT_SYMLINK_REFUSED");
+      await expect(lstat(path.join(outside, "storage"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects oversized image input before invoking image compression", async () => {
+    const s = await loadStorage();
+    const oversized = Buffer.alloc(10 * 1024 * 1024 + 1);
+    await expect(s.uploadToStorage("payment-proofs", "oversized.png", oversized, "image/png", false))
+      .rejects.toThrow("STORAGE_FILE_TOO_LARGE");
+  });
+
+  it("rejects configured per-object limits above the 10 MiB compatibility ceiling", async () => {
+    process.env.TENANT_POS_LOCAL_STORAGE_MAX_FILE_BYTES = String(10 * 1024 * 1024 + 1);
+    await expect(loadStorage()).rejects.toThrow("TENANT_POS_LOCAL_STORAGE_MAX_FILE_BYTES_INVALID");
+    delete process.env.TENANT_POS_LOCAL_STORAGE_MAX_FILE_BYTES;
+  });
+
+  it("keeps logical deletion idempotent and removes every retained generation", async () => {
+    const s = await loadStorage();
+    await expect(s.deleteFromStorage("payment-proofs", "not-created.pdf")).resolves.toBeUndefined();
+    await s.uploadToStorage("payment-proofs", "delete-me.pdf", Buffer.from("old"), "application/pdf", false, { compressImage: false });
+    await s.uploadToStorage("payment-proofs", "delete-me.pdf", Buffer.from("new"), "application/pdf", false, { compressImage: false });
+    const directory = path.join(root, "payment-proofs");
+    const { readdir } = await import("node:fs/promises");
+    expect((await readdir(directory)).filter((name) => name.startsWith("delete-me.pdf.data-")).length).toBe(2);
+    await expect(s.deleteFromStorage("payment-proofs", "delete-me.pdf")).resolves.toBeUndefined();
+    await expect(s.deleteFromStorage("payment-proofs", "delete-me.pdf")).resolves.toBeUndefined();
+    expect((await readdir(directory)).filter((name) => name.startsWith("delete-me.pdf.data-") || name === "delete-me.pdf.meta.json")).toEqual([]);
+  });
+
+  it("supports the maximum 180-character object basename with short internal temp names", async () => {
+    const s = await loadStorage();
+    const filename = `${"a".repeat(176)}.pdf`;
+    const ref = await s.uploadToStorage("payment-proofs", filename, Buffer.from("PDF"), "application/pdf", false, { compressImage: false });
+    expect(ref).toBe(`payment-proofs/${filename}`);
+    const result = await s.downloadFromStorage("payment-proofs", filename);
+    expect(result.buffer.toString()).toBe("PDF");
+  });
+
 
   it("rejects a private object even when its exact path is requested by a public reader", async () => {
     const s = await loadStorage();

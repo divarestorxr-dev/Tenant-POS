@@ -111,7 +111,10 @@ router.get("/pending-payments/:id/proof", async (req, res) => {
       proofImageUrl: tenantPaymentsTable.proofImageUrl,
     })
     .from(tenantPaymentsTable)
-    .where(eq(tenantPaymentsTable.id, paymentId))
+    .where(and(
+      eq(tenantPaymentsTable.id, paymentId),
+      req.siteId > 0 ? eq(tenantPaymentsTable.siteId, req.siteId) : undefined,
+    ))
     .limit(1);
 
   const storedUrl = payment?.proofUrl || payment?.proofImageUrl;

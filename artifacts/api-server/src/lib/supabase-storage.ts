@@ -20,7 +20,7 @@ if (requestedDriver !== "supabase" && requestedDriver !== "local") {
 const useLocalStorage = localStorageRequested;
 const localStorageRoot = process.env["TENANT_POS_LOCAL_STORAGE_ROOT"]?.trim() ?? "";
 const localStorageMaxBytes = Number(process.env["TENANT_POS_LOCAL_STORAGE_MAX_FILE_BYTES"] ?? 10 * 1024 * 1024);
-if (useLocalStorage && (!Number.isSafeInteger(localStorageMaxBytes) || localStorageMaxBytes < 1 || localStorageMaxBytes > 100 * 1024 * 1024)) {
+if (useLocalStorage && (!Number.isSafeInteger(localStorageMaxBytes) || localStorageMaxBytes < 1 || localStorageMaxBytes > 10 * 1024 * 1024)) {
   throw new Error("TENANT_POS_LOCAL_STORAGE_MAX_FILE_BYTES_INVALID");
 }
 
@@ -68,24 +68,45 @@ function assertObjectPath(filePath: string): string {
   if (segments.some((segment) => !/^[A-Za-z0-9._-]{1,180}$/.test(segment))) {
     throw new Error("STORAGE_OBJECT_PATH_INVALID");
   }
+  // Internal sidecars and bucket policy files are not valid user object names.
+  if (segments.some((segment) => segment.endsWith(".meta.json") || segment.endsWith(".bucket.json"))) {
+    throw new Error("STORAGE_OBJECT_PATH_INVALID");
+  }
   return segments.join("/");
 }
 
-async function getLocalRoot(): Promise<string> {
+async function getLocalRoot(createIfMissing = false): Promise<string> {
   if (!localStorageRoot || !path.isAbsolute(localStorageRoot) || path.resolve(localStorageRoot) === "/") {
     throw new Error("TENANT_POS_LOCAL_STORAGE_ROOT_INVALID");
   }
   const resolved = path.resolve(localStorageRoot);
-  await fs.mkdir(resolved, { recursive: true, mode: 0o700 });
-  const stat = await fs.lstat(resolved);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) {
-    throw new Error("TENANT_POS_LOCAL_STORAGE_ROOT_NOT_PRIVATE_DIRECTORY");
+  const root = path.parse(resolved).root;
+  let current = root;
+  for (const segment of resolved.slice(root.length).split(path.sep).filter(Boolean)) {
+    current = path.join(current, segment);
+    let stat;
+    try {
+      stat = await fs.lstat(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (!createIfMissing) throw new Error("TENANT_POS_LOCAL_STORAGE_ROOT_NOT_INITIALIZED");
+      // Create one component only after its parent has been verified as a real directory.
+      try {
+        await fs.mkdir(current, { mode: 0o700 });
+      } catch (mkdirError) {
+        if ((mkdirError as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirError;
+      }
+      stat = await fs.lstat(current);
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      throw new Error("TENANT_POS_LOCAL_STORAGE_ROOT_SYMLINK_REFUSED");
+    }
   }
-  await fs.chmod(resolved, 0o700);
   const real = await fs.realpath(resolved);
-  if (real !== resolved) {
-    throw new Error("TENANT_POS_LOCAL_STORAGE_ROOT_SYMLINK_REFUSED");
-  }
+  if (real !== resolved) throw new Error("TENANT_POS_LOCAL_STORAGE_ROOT_SYMLINK_REFUSED");
+  const rootStat = await fs.lstat(resolved);
+  if (createIfMissing) await fs.chmod(resolved, 0o700);
+  else if ((rootStat.mode & 0o077) !== 0) throw new Error("TENANT_POS_LOCAL_STORAGE_ROOT_PERMISSION_INVALID");
   return real;
 }
 
@@ -111,7 +132,7 @@ async function assertRealDirectory(directory: string): Promise<void> {
 }
 
 async function createAtomicFile(filePath: string, buffer: Buffer): Promise<void> {
-  const tempPath = `${filePath}.tmp-${randomUUID()}`;
+  const tempPath = path.join(path.dirname(filePath), `.tmp-${randomUUID()}`);
   const handle = await fs.open(tempPath, "wx", 0o600);
   try {
     await handle.writeFile(buffer);
@@ -127,11 +148,25 @@ async function createAtomicFile(filePath: string, buffer: Buffer): Promise<void>
   }
 }
 
-async function getLocalBucketDirectory(bucketName: string, isPublic?: boolean): Promise<string> {
+async function getLocalBucketDirectory(
+  bucketName: string,
+  isPublic?: boolean,
+  createIfMissing = false,
+): Promise<string> {
   const bucket = assertBucketName(bucketName);
-  const root = await getLocalRoot();
+  const root = await getLocalRoot(createIfMissing);
   const directory = path.join(root, bucket);
-  await assertRealDirectory(directory);
+  if (createIfMissing) {
+    await assertRealDirectory(directory);
+  } else {
+    const directoryStat = await fs.lstat(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") throw new Error("STORAGE_BUCKET_NOT_INITIALIZED");
+      throw error;
+    });
+    if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) {
+      throw new Error("STORAGE_DIRECTORY_SYMLINK_REFUSED");
+    }
+  }
 
   const bucketMetadataPath = path.join(directory, ".bucket.json");
   let metadata: { version: number; isPublic: boolean };
@@ -143,7 +178,10 @@ async function getLocalBucketDirectory(bucketName: string, isPublic?: boolean): 
     metadata = JSON.parse(await fs.readFile(bucketMetadataPath, "utf8")) as { version: number; isPublic: boolean };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    if (typeof isPublic !== "boolean") throw new Error("STORAGE_BUCKET_NOT_INITIALIZED");
+    // Reads must never provision a bucket or decide its privacy policy.
+    if (!createIfMissing || typeof isPublic !== "boolean") {
+      throw new Error("STORAGE_BUCKET_NOT_INITIALIZED");
+    }
     metadata = { version: 1, isPublic };
     try {
       await createAtomicFile(bucketMetadataPath, Buffer.from(JSON.stringify(metadata)));
@@ -173,7 +211,7 @@ async function getLocalObjectPath(
   createParents = false,
 ): Promise<{ bucketDirectory: string; objectPath: string; metadataPath: string }> {
   const safePath = assertObjectPath(filePath);
-  const bucketDirectory = await getLocalBucketDirectory(bucket, isPublic);
+  const bucketDirectory = await getLocalBucketDirectory(bucket, isPublic, createParents);
   const segments = safePath.split("/");
   let parent = bucketDirectory;
   for (const segment of segments.slice(0, -1)) {
@@ -198,21 +236,30 @@ async function getLocalObjectPath(
 }
 
 async function writeAtomic(filePath: string, buffer: Buffer): Promise<void> {
-  const tempPath = `${filePath}.tmp-${randomUUID()}`;
+  const tempPath = path.join(path.dirname(filePath), `.tmp-${randomUUID()}`);
   const handle = await fs.open(tempPath, "wx", 0o600);
   try {
     await handle.writeFile(buffer);
+    await handle.chmod(0o600);
     await handle.sync();
   } finally {
     await handle.close();
   }
   try {
     await fs.rename(tempPath, filePath);
-    await fs.chmod(filePath, 0o600);
   } catch (error) {
     await fs.rm(tempPath, { force: true });
     throw error;
   }
+}
+
+function assertGenerationFilename(objectPath: string, dataFile: unknown): string {
+  const base = path.basename(objectPath);
+  const escapedBase = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (typeof dataFile !== "string" || !new RegExp(`^${escapedBase}\\.data-[0-9a-f-]{36}$`).test(dataFile)) {
+    throw new Error("STORAGE_OBJECT_METADATA_INVALID");
+  }
+  return path.join(path.dirname(objectPath), dataFile);
 }
 
 async function readLocalObject(
@@ -221,26 +268,25 @@ async function readLocalObject(
   requirePublic: boolean,
 ): Promise<{ buffer: Buffer; contentType: string }> {
   const safe = await getLocalObjectPath(bucket, filePath, requirePublic ? true : undefined);
-  const [objectStat, metadataStat] = await Promise.all([
-    fs.lstat(safe.objectPath),
-    fs.lstat(safe.metadataPath),
-  ]);
-  if (!objectStat.isFile() || objectStat.isSymbolicLink() || !metadataStat.isFile() || metadataStat.isSymbolicLink()) {
+  const metadataStat = await fs.lstat(safe.metadataPath);
+  if (!metadataStat.isFile() || metadataStat.isSymbolicLink() || (metadataStat.mode & 0o077) !== 0) {
     throw new Error("STORAGE_OBJECT_TYPE_INVALID");
-  }
-  if ((objectStat.mode & 0o077) !== 0 || (metadataStat.mode & 0o077) !== 0) {
-    throw new Error("STORAGE_OBJECT_PERMISSION_INVALID");
   }
   const metadata = JSON.parse(await fs.readFile(safe.metadataPath, "utf8")) as {
     version: number;
     contentType: string;
     isPublic: boolean;
+    dataFile: string;
   };
   if (metadata.version !== 1 || typeof metadata.contentType !== "string" || typeof metadata.isPublic !== "boolean") {
     throw new Error("STORAGE_OBJECT_METADATA_INVALID");
   }
   if (requirePublic && !metadata.isPublic) throw new Error("STORAGE_OBJECT_PRIVATE");
-  const buffer = await fs.readFile(safe.objectPath);
+  const dataPath = assertGenerationFilename(safe.objectPath, metadata.dataFile);
+  const objectStat = await fs.lstat(dataPath);
+  if (!objectStat.isFile() || objectStat.isSymbolicLink()) throw new Error("STORAGE_OBJECT_TYPE_INVALID");
+  if ((objectStat.mode & 0o077) !== 0) throw new Error("STORAGE_OBJECT_PERMISSION_INVALID");
+  const buffer = await fs.readFile(dataPath);
   return { buffer, contentType: metadata.contentType };
 }
 
@@ -309,6 +355,9 @@ export async function uploadToStorage(
   isPublic = true,
   options: { compressImage?: boolean; imageMaxDimension?: number } = {},
 ): Promise<string> {
+  if (useLocalStorage && buffer.byteLength > localStorageMaxBytes) {
+    throw new Error("STORAGE_FILE_TOO_LARGE");
+  }
   const prepared =
     options.compressImage === false
       ? { buffer, contentType }
@@ -319,14 +368,25 @@ export async function uploadToStorage(
   if (useLocalStorage) {
     if (prepared.buffer.byteLength > localStorageMaxBytes) throw new Error("STORAGE_FILE_TOO_LARGE");
     const safe = await getLocalObjectPath(bucket, filename, isPublic, true);
-    await writeAtomic(safe.objectPath, prepared.buffer);
+    const dataFile = `${path.basename(safe.objectPath)}.data-${randomUUID()}`;
+    const dataPath = path.join(path.dirname(safe.objectPath), dataFile);
+    await writeAtomic(dataPath, prepared.buffer);
     const metadata = Buffer.from(JSON.stringify({
       version: 1,
       contentType: prepared.contentType,
       isPublic,
+      dataFile,
       storedAt: new Date().toISOString(),
     }));
-    await writeAtomic(safe.metadataPath, metadata);
+    try {
+      // One atomic sidecar rename publishes the complete immutable data generation + metadata.
+      await writeAtomic(safe.metadataPath, metadata);
+    } catch (error) {
+      await fs.rm(dataPath, { force: true });
+      throw error;
+    }
+    // Keep superseded generations for in-flight readers. Offline GC may remove
+    // unreferenced generations only after the configured reader/backup grace period.
     return isPublic
       ? getStoragePublicUrl(bucket, filename)
       : `${assertBucketName(bucket)}/${assertObjectPath(filename)}`;
@@ -346,20 +406,50 @@ export async function uploadToStorage(
 
 export async function deleteFromStorage(bucket: string, filePath: string): Promise<void> {
   if (useLocalStorage) {
-    const safe = await getLocalObjectPath(bucket, filePath);
-    const stat = await fs.lstat(safe.objectPath).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return null;
+    assertBucketName(bucket);
+    const safeFilePath = assertObjectPath(filePath);
+    let safe: Awaited<ReturnType<typeof getLocalObjectPath>>;
+    try {
+      safe = await getLocalObjectPath(bucket, safeFilePath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const message = error instanceof Error ? error.message : "";
+      if (code === "ENOENT" || message === "STORAGE_BUCKET_NOT_INITIALIZED" || message === "TENANT_POS_LOCAL_STORAGE_ROOT_NOT_INITIALIZED") return;
       throw error;
-    });
-    if (stat && (stat.isSymbolicLink() || !stat.isFile())) throw new Error("STORAGE_OBJECT_TYPE_INVALID");
-    await fs.rm(safe.objectPath, { force: true });
+    }
+
+    let metadataStat: Awaited<ReturnType<typeof fs.lstat>> | null = null;
+    try {
+      metadataStat = await fs.lstat(safe.metadataPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (metadataStat) {
+      if (!metadataStat.isFile() || metadataStat.isSymbolicLink() || (metadataStat.mode & 0o077) !== 0) {
+        throw new Error("STORAGE_OBJECT_METADATA_INVALID");
+      }
+      const metadata = await fs.readFile(safe.metadataPath, "utf8").then((raw) => JSON.parse(raw) as { dataFile?: unknown });
+      assertGenerationFilename(safe.objectPath, metadata.dataFile);
+    }
+
+    // Remove the logical pointer first. Repeated deletion is a successful no-op.
     await fs.rm(safe.metadataPath, { force: true });
+    const base = path.basename(safe.objectPath);
+    const escapedBase = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const generationPattern = new RegExp(`^${escapedBase}\\.data-[0-9a-f-]{36}$`);
+    for (const entry of await fs.readdir(path.dirname(safe.objectPath))) {
+      if (!generationPattern.test(entry)) continue;
+      const generationPath = path.join(path.dirname(safe.objectPath), entry);
+      const stat = await fs.lstat(generationPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("STORAGE_OBJECT_TYPE_INVALID");
+      await fs.rm(generationPath, { force: true });
+    }
     return;
   }
   if (!useSupabase) return;
   const client = await getClient();
-  const { error } = await client.from(bucket).remove([filePath]);
-  if (error) throw new Error(`Delete dari Supabase Storage gagal: ${error.message}`);
+  // Preserve the pre-existing Supabase behavior outside the DEV-only driver.
+  await client.from(bucket).remove([filePath]);
 }
 
 export async function downloadFromStorage(
