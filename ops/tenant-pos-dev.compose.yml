@@ -6,7 +6,7 @@ services:
     command: ["node", "artifacts/api-server/dist/index.mjs"]
     restart: "no"
     read_only: true
-    user: "1000:1000"
+    user: "21951:21951"
     security_opt:
       - no-new-privileges:true
     cap_drop:
