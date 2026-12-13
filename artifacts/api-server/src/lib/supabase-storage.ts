@@ -133,8 +133,8 @@ async function assertRealDirectory(directory: string): Promise<void> {
 }
 
 async function withLocalObjectLock<T>(bucket: string, filePath: string, operation: () => Promise<T>): Promise<T> {
-  const client = await pool.connect();
   const lockKey = `tenant-pos-storage:${assertBucketName(bucket)}:${assertObjectPath(filePath)}`;
+  const client = await pool.connect();
   let transactionOpen = false;
   let releaseError: Error | undefined;
   try {
@@ -146,7 +146,10 @@ async function withLocalObjectLock<T>(bucket: string, filePath: string, operatio
     transactionOpen = false;
     return result;
   } catch (error) {
-    if (transactionOpen) {
+    if (!transactionOpen) {
+      // BEGIN failed: do not reuse a client with uncertain transaction state.
+      releaseError = error instanceof Error ? error : new Error("TENANT_POS_STORAGE_LOCK_BEGIN_FAILED");
+    } else {
       try {
         await client.query("ROLLBACK");
       } catch (rollbackError) {

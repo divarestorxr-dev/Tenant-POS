@@ -266,6 +266,36 @@ describe("Tenant POS DEV local storage driver", () => {
     expect((await readdir(directory)).filter((name) => name.startsWith("delete-me.pdf.data-") || name === "delete-me.pdf.meta.json")).toEqual([]);
   });
 
+  it("validates object identifiers before acquiring a pooled client", async () => {
+    const s = await loadStorage();
+    const { pool } = await import("@workspace/db");
+    const connect = vi.spyOn(pool, "connect").mockRejectedValue(new Error("UNEXPECTED_POOL_CONNECT"));
+    try {
+      await expect(s.downloadFromStorage("payment-proofs", "../invalid.pdf")).rejects.toThrow("STORAGE_OBJECT_PATH_INVALID");
+      await expect(s.deleteFromStorage("../invalid", "proof.pdf")).rejects.toThrow("STORAGE_BUCKET_NAME_INVALID");
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      connect.mockRestore();
+    }
+  });
+
+  it("discards the client when BEGIN fails", async () => {
+    const s = await loadStorage();
+    const { pool } = await import("@workspace/db");
+    const failure = new Error("INJECTED_BEGIN_FAILURE");
+    const query = vi.fn().mockRejectedValue(failure);
+    const release = vi.fn();
+    const connect = vi.spyOn(pool, "connect").mockResolvedValue({ query, release } as never);
+    try {
+      await expect(s.downloadFromStorage("payment-proofs", "proof.pdf")).rejects.toBe(failure);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(query).toHaveBeenCalledWith("BEGIN");
+      expect(release).toHaveBeenCalledWith(failure);
+    } finally {
+      connect.mockRestore();
+    }
+  });
+
   it("destroys a pooled client when rollback fails after a storage operation error", async () => {
     const s = await loadStorage();
     await s.uploadToStorage("payment-proofs", "rollback-seed.pdf", Buffer.from("seed"), "application/pdf", false, { compressImage: false });
