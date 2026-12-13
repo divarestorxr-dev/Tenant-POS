@@ -22,7 +22,9 @@ vi.mock("@/contexts/site-context", () => ({
 const mockBookings = [
   {
     id: 1,
+    siteId: 1,
     tenantId: 1,
+    documentUrl: "/api/storage/private/contract-docs?path=tod.pdf",
     tenantName: "Toko Maju",
     unitCode: "A01",
     floor: "1",
@@ -41,7 +43,9 @@ const mockBookings = [
   },
   {
     id: 2,
+    siteId: 2,
     tenantId: 2,
+    documentUrl: "/api/storage/private/contract-docs?path=sport.pdf",
     tenantName: "Butik Cantik",
     unitCode: "B02",
     floor: "2",
@@ -88,6 +92,17 @@ describe("Fase 2 — Halaman Booking Tenant (Frontend)", () => {
     await waitFor(() => {
       expect(screen.getAllByText("Toko Maju").length).toBeGreaterThan(0);
     }, { timeout: 5000 });
+  });
+
+  it("membuka dokumen sesuai site pemilik kontrak, bukan site default", async () => {
+    setupFetchMock();
+    const BookingTenant = (await import("@/pages/booking-tenant")).default;
+    renderWithProviders(<BookingTenant />, { user: withUser() });
+    const links = await screen.findAllByRole("link", { name: "Dok. Kontrak" });
+    expect(links.map(link => link.getAttribute("href"))).toEqual(expect.arrayContaining([
+      "/api/storage/private/contract-docs?path=tod.pdf&siteId=1",
+      "/api/storage/private/contract-docs?path=sport.pdf&siteId=2",
+    ]));
   });
 
   it("menampilkan status kontrak dari booking", async () => {

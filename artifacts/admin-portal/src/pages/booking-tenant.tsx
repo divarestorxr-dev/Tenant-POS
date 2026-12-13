@@ -1,5 +1,6 @@
 import { apiFetch } from "@/lib/api";
 import { asArray } from "@/lib/api-shape";
+import { privateStorageUrlForSite } from "@/lib/private-storage-url";
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
@@ -67,6 +68,7 @@ type Tenant = {
 
 type BookingWithTenant = {
   id: number;
+  siteId: number | null;
   tenantId: number;
   tenantName: string | null;
   boothNumber: string | null;
@@ -948,7 +950,7 @@ export default function BookingTenant() {
                             <div className="font-mono text-xs">{booking.contractNumber || booking.orderNumber || `#${booking.id}`}</div>
                             {booking.documentUrl && (
                               <a
-                                href={booking.documentUrl}
+                                href={privateStorageUrlForSite(booking.documentUrl, booking.siteId ?? activeSiteId)}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="inline-flex items-center gap-1 text-xs text-blue-600 hover:underline mt-0.5"
@@ -1393,7 +1395,7 @@ export default function BookingTenant() {
                       </span>
                       <div className="flex items-center gap-1 shrink-0">
                         <a
-                          href={form.documentUrl}
+                          href={privateStorageUrlForSite(form.documentUrl, editTarget?.siteId ?? activeSiteId)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="p-1 rounded hover:bg-accent"

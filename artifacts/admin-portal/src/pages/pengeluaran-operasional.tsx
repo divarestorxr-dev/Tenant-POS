@@ -34,6 +34,7 @@ import {
   ChevronsUpDown, Check, Building2,
 } from "lucide-react";
 import { useSite } from "@/contexts/site-context";
+import { privateStorageUrlForSite } from "@/lib/private-storage-url";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -402,7 +403,7 @@ export default function PengeluaranOperasional() {
     // Restore upload state when editing existing receipt
     setUploadState(
       exp.receiptUrl
-        ? { status: "done", url: exp.receiptUrl, previewSrc: exp.receiptUrl, previewIsImage: /\.(?:jpe?g|png|webp)(?:$|[?#])/i.test(exp.receiptUrl), extractedAmount: null, confidence: 0 }
+        ? { status: "done", url: exp.receiptUrl, previewSrc: privateStorageUrlForSite(exp.receiptUrl, exp.siteId), previewIsImage: /\.(?:jpe?g|png|webp)(?:$|[?#])/i.test(exp.receiptUrl), extractedAmount: null, confidence: 0 }
         : { status: "idle" }
     );
     setFormOpen(true);
@@ -707,7 +708,7 @@ export default function PengeluaranOperasional() {
                       <TableCell className="text-xs">{METHOD_LABEL[row.paymentMethod] ?? row.paymentMethod}</TableCell>
                       <TableCell>
                         {row.receiptUrl ? (
-                          <a href={row.receiptUrl} target="_blank" rel="noopener noreferrer"
+                          <a href={privateStorageUrlForSite(row.receiptUrl, row.siteId)} target="_blank" rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 text-xs text-primary hover:underline">
                             Lihat <ExternalLink className="h-3 w-3" />
                           </a>
