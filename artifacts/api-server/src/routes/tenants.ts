@@ -9,6 +9,7 @@ import { eq, asc, desc, and, inArray, sql } from "drizzle-orm";
 import { requireAnyRole } from "../middlewares/auth";
 import { logAudit } from "../lib/audit";
 import { sseBroker } from "../lib/sse-broker";
+import { isAllowedPublicStorageUrl } from "../lib/supabase-storage";
 
 const router: IRouter = Router();
 
@@ -435,7 +436,7 @@ router.patch("/tenants/:id/logo", async (req, res) => {
   const { logoUrl } = req.body as { logoUrl?: unknown };
   const isValidLogoUrl =
     typeof logoUrl === "string" &&
-    (logoUrl.startsWith("https://") || logoUrl.startsWith("http://"));
+    isAllowedPublicStorageUrl(logoUrl, "tenant-logos");
   if (!isValidLogoUrl) {
     res.status(400).json({ error: "logoUrl tidak valid" });
     return;

@@ -915,6 +915,23 @@ export default function TenantInvoices() {
   } | null>(null);
   const [linkCopied, setLinkCopied] = useState(false);
 
+  // Only announce success after the browser actually confirms clipboard access.
+  async function copyPaymentLink() {
+    if (!paymentLinkDialog?.link) return;
+    setLinkCopied(false);
+    try {
+      await navigator.clipboard.writeText(paymentLinkDialog.link);
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 3000);
+    } catch {
+      toast({
+        title: "Link belum tersalin",
+        description: "Gunakan tombol Buka Halaman Pembayaran, atau pilih teks link dan salin manual.",
+        variant: "destructive",
+      });
+    }
+  }
+
   // Pilihan dan dialog milik site lama tidak boleh ikut tampil setelah lokasi berganti.
   useEffect(() => {
     setSelectedIds(new Set());
@@ -1267,8 +1284,16 @@ export default function TenantInvoices() {
 
   const copyLinkMutation = useMutation({
     mutationFn: async (id: number) => {
-      const res = await apiFetch<{ link: string; invoiceNumber: string; error?: string }>(`${BASE}/api/tenant-invoices/${id}/payment-link`);
-      return res;
+      const res = await apiFetchBase(`${BASE}/api/tenant-invoices/${id}/payment-link`);
+      const data = await res.json().catch(() => ({})) as { link?: string; invoiceNumber?: string; error?: string };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      if (!data.link) throw new Error("Link pembayaran tidak tersedia");
+      const parsed = new URL(data.link);
+      if (!["https:", "http:"].includes(parsed.protocol) || parsed.username || parsed.password ||
+          !/^\/bayar\/[^/]+$/.test(parsed.pathname)) {
+        throw new Error("Alamat link pembayaran tidak valid");
+      }
+      return { link: parsed.href, invoiceNumber: data.invoiceNumber };
     },
     onMutate: (id) => setCopyingLinkId(id),
     onSettled: () => setCopyingLinkId(null),
@@ -3236,30 +3261,32 @@ export default function TenantInvoices() {
               <p className="text-sm text-muted-foreground mb-2">
                 {paymentLinkDialog?.mode !== "manual"
                   ? "Kirim link ini secara manual ke tenant (copy lalu kirim via WA, SMS, atau email):"
-                  : "Salin link berikut dan kirimkan ke tenant melalui WA, SMS, atau media lain:"
+                  : "Buka halaman pembayaran langsung, atau salin link untuk dikirim kepada tenant:"
                 }
               </p>
               <div
-                className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2 cursor-pointer hover:bg-muted/60 transition-colors group"
-                title="Klik untuk menyalin"
-                onClick={() => {
-                  if (paymentLinkDialog?.link) {
-                    void navigator.clipboard.writeText(paymentLinkDialog.link);
-                    setLinkCopied(true);
-                    setTimeout(() => setLinkCopied(false), 3000);
-                  }
-                }}
+                className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2"
+                title="Link pembayaran"
               >
                 <Link2 className="h-4 w-4 text-muted-foreground shrink-0" />
                 <span className="flex-1 text-xs font-mono break-all select-all">
                   {paymentLinkDialog?.link}
                 </span>
-                <Copy className="h-3.5 w-3.5 text-muted-foreground shrink-0 opacity-0 group-hover:opacity-100 transition-opacity" />
+                <button type="button" aria-label="Salin alamat pembayaran" title="Salin alamat pembayaran" className="p-2 rounded hover:bg-muted" onClick={() => void copyPaymentLink()}>
+                  <Copy className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                </button>
               </div>
               {linkCopied && (
-                <p className="text-xs text-green-600 mt-1.5 flex items-center gap-1">
+                <p className="text-xs text-green-600 mt-1.5 flex items-center gap-1" role="status">
                   <CheckCheck className="h-3.5 w-3.5" />Link berhasil disalin ke clipboard!
                 </p>
+              )}
+              {paymentLinkDialog?.link && /^https?:\/\//i.test(paymentLinkDialog.link) && (
+                <Button asChild className="w-full mt-3">
+                  <a href={paymentLinkDialog.link} target="_blank" rel="noopener noreferrer">
+                    <Link2 className="h-4 w-4 mr-1.5" /> Buka Halaman Pembayaran
+                  </a>
+                </Button>
               )}
             </div>
           </div>
@@ -3269,13 +3296,7 @@ export default function TenantInvoices() {
             </Button>
             <Button
               className={linkCopied ? "bg-green-600 hover:bg-green-700" : ""}
-              onClick={() => {
-                if (paymentLinkDialog?.link) {
-                  void navigator.clipboard.writeText(paymentLinkDialog.link);
-                  setLinkCopied(true);
-                  setTimeout(() => setLinkCopied(false), 3000);
-                }
-              }}
+              onClick={() => void copyPaymentLink()}
             >
               {linkCopied
                 ? <><CheckCheck className="h-4 w-4 mr-1.5" />Tersalin!</>

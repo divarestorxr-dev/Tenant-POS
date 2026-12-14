@@ -18,6 +18,7 @@ import { logAudit } from "../lib/audit";
 import { sseBroker } from "../lib/sse-broker";
 import { writePaymentEvent, normalizePaymentMethod } from "../lib/payment-events";
 import { generateReceiptHtml, saveReceiptFile } from "../lib/pos-receipt";
+import { reverseInvoiceJournal } from "../lib/reverse-invoice-journal";
 import { postPosPaymentJournal } from "../lib/pos-journal";
 import { sendPosPaymentSuccess, getSiteCompanyName, sendAdminPosPaymentAlert, notifyAdminGroup, getAdminNotifyPhones } from "../lib/whatsapp";
 import { recordPayment, LedgerError } from "../lib/payment-ledger";
@@ -530,7 +531,7 @@ router.get("/tenant-pos/tenants/:tenantId/payments", async (req, res) => {
         refundAmount: Number(p.refundAmount ?? 0),
         refundReason: p.refundReason,
         refundStatus: p.refundStatus,
-        isManual: p.bookingId === null,
+        isManual: p.bookingId === null && p.invoiceId == null,
       }))
     );
   } catch (err) {
@@ -1620,7 +1621,7 @@ router.post("/tenant-pos/payments/:id/void", paymentRateLimiter, async (req, res
         .where(eq(tenantPaymentsTable.id, paymentId))
         .for("update");
 
-      if (!payment) throw Object.assign(new Error("Data pembayaran tidak ditemukan"), { status: 404 });
+      if (!payment || (req.siteId > 0 && payment.siteId !== req.siteId)) throw Object.assign(new Error("Data pembayaran tidak ditemukan"), { status: 404 });
       if (payment.isVoided) throw Object.assign(new Error("Pembayaran ini sudah di-void"), { status: 409 });
 
       const duplicateOfPaymentId = parsed.data.duplicateOfPaymentId ?? null;
@@ -1648,6 +1649,10 @@ router.post("/tenant-pos/payments/:id/void", paymentRateLimiter, async (req, res
           throw Object.assign(new Error("Pembayaran asli harus berasal dari tenant yang sama"), { status: 400 });
         }
       }
+
+      const reversalEntryId = payment.invoiceId
+        ? await reverseInvoiceJournal(tx, payment)
+        : null;
 
       await tx
         .update(tenantPaymentsTable)
@@ -1720,7 +1725,7 @@ router.post("/tenant-pos/payments/:id/void", paymentRateLimiter, async (req, res
         }
       }
 
-      return payment;
+      return { ...payment, reversalEntryId };
     });
 
     logAudit(req, {
@@ -1731,6 +1736,7 @@ router.post("/tenant-pos/payments/:id/void", paymentRateLimiter, async (req, res
       afterData: {
         id: result.id,
         isVoided: true,
+        reversalEntryId: result.reversalEntryId,
         voidReason: parsed.data.voidReason,
         duplicateOfPaymentId: parsed.data.duplicateOfPaymentId ?? null,
       },

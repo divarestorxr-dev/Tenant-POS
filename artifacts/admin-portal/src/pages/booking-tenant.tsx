@@ -1,5 +1,6 @@
 import { apiFetch } from "@/lib/api";
 import { asArray } from "@/lib/api-shape";
+import { privateStorageUrlForSite } from "@/lib/private-storage-url";
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
@@ -67,6 +68,7 @@ type Tenant = {
 
 type BookingWithTenant = {
   id: number;
+  siteId: number | null;
   tenantId: number;
   tenantName: string | null;
   boothNumber: string | null;
@@ -215,12 +217,17 @@ function daysUntil(endDate: string | null | undefined): number | null {
 }
 
 function docFileName(url: string): string {
+  try {
+    const parsed = new URL(url, window.location.origin);
+    const storedPath = parsed.searchParams.get("path");
+    if (storedPath) return storedPath.split("/").pop() ?? "dokumen";
+  } catch { /* fallback for legacy URLs */ }
   const parts = url.split("/");
   return parts[parts.length - 1] ?? "dokumen";
 }
 
 function isLocalUpload(url: string): boolean {
-  return url.startsWith("/uploads/");
+  return url.startsWith("/uploads/") || url.startsWith("/api/storage/private/contract-docs?");
 }
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
@@ -943,7 +950,7 @@ export default function BookingTenant() {
                             <div className="font-mono text-xs">{booking.contractNumber || booking.orderNumber || `#${booking.id}`}</div>
                             {booking.documentUrl && (
                               <a
-                                href={booking.documentUrl}
+                                href={privateStorageUrlForSite(booking.documentUrl, booking.siteId ?? activeSiteId)}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="inline-flex items-center gap-1 text-xs text-blue-600 hover:underline mt-0.5"
@@ -1388,7 +1395,7 @@ export default function BookingTenant() {
                       </span>
                       <div className="flex items-center gap-1 shrink-0">
                         <a
-                          href={form.documentUrl}
+                          href={privateStorageUrlForSite(form.documentUrl, editTarget?.siteId ?? activeSiteId)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="p-1 rounded hover:bg-accent"
@@ -1450,10 +1457,10 @@ export default function BookingTenant() {
                     <div className="flex flex-col gap-1">
                       <span className="text-xs text-muted-foreground">atau tempel URL dokumen:</span>
                       <Input
-                        type="url"
+                        type="text"
                         value={form.documentUrl}
                         onChange={(e) => setForm(f => ({ ...f, documentUrl: e.target.value }))}
-                        placeholder="https://drive.google.com/..."
+                        placeholder="URL dokumen atau tautan Drive..."
                         className="text-sm"
                       />
                     </div>
