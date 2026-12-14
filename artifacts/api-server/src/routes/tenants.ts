@@ -10,6 +10,7 @@ import { requireAnyRole } from "../middlewares/auth";
 import { logAudit } from "../lib/audit";
 import { sseBroker } from "../lib/sse-broker";
 import { isAllowedPublicStorageUrl } from "../lib/supabase-storage";
+import { siteScope, newRecordSite, retainsRecordSite, isConcreteSite, parseTenantIds } from "../lib/tenant-site-scope";
 
 const router: IRouter = Router();
 
@@ -18,11 +19,10 @@ router.use("/tenants", requireAnyRole("owner", "admin"));
 router.get("/tenants", async (req, res) => {
   try {
     const siteId = req.siteId;
-    const conditions = siteId > 0 ? [eq(tenantsTable.siteId, siteId)] : [];
     const rows = await db
       .select()
       .from(tenantsTable)
-      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .where(siteScope(tenantsTable.siteId, siteId))
       .orderBy(asc(tenantsTable.id));
 
     if (rows.length === 0) { res.json([]); return; }
@@ -44,6 +44,7 @@ router.get("/tenants", async (req, res) => {
         .where(
           and(
             inArray(tenantBookingsTable.tenantId, tenantIds),
+            siteScope(tenantBookingsTable.siteId, siteId),
             inArray(tenantBookingsTable.contractStatus, ["active", "expiring_soon"]),
             inArray(tenantBookingsTable.bookingStatus, ["aktif", "active", "confirmed"]),
           ),
@@ -58,6 +59,7 @@ router.get("/tenants", async (req, res) => {
         .where(
           and(
             inArray(tenantInvoicesTable.tenantId, tenantIds),
+            siteScope(tenantInvoicesTable.siteId, siteId),
             inArray(tenantInvoicesTable.status, ["unpaid", "overdue", "partial"]),
             sql`COALESCE(${tenantInvoicesTable.outstandingAmount}, 0)::numeric > 0`,
             sql`(${tenantInvoicesTable.periodStart} IS NULL OR ${tenantInvoicesTable.periodStart}::date <= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::date)`,
@@ -94,13 +96,21 @@ router.get("/tenants", async (req, res) => {
 });
 
 router.post("/tenants", async (req, res) => {
-  const body = req.siteId > 0 ? { ...req.body, siteId: req.siteId } : req.body;
+  const siteId = newRecordSite(req.siteId, req.body?.siteId);
+  if (siteId === null) {
+    res.status(400).json({ error: "Pilih lokasi tenant yang valid" });
+    return;
+  }
+  const body = { ...req.body, siteId };
   const parsed = insertTenantSchema.safeParse(body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.message });
     return;
   }
   try {
+    const [site] = await db.select({ id: mallSitesTable.id }).from(mallSitesTable)
+      .where(eq(mallSitesTable.id, siteId)).limit(1);
+    if (!site) { res.status(404).json({ error: "Site tidak ditemukan" }); return; }
     // Auto-assign company_id dari site jika belum diset
     let companyId = parsed.data.companyId ?? null;
     if (!companyId && parsed.data.siteId) {
@@ -133,14 +143,12 @@ router.post("/tenants", async (req, res) => {
 
 router.get("/tenants/:id", async (req, res) => {
   const id = Number(req.params.id);
-  if (isNaN(id)) {
+  if (!Number.isSafeInteger(id) || id <= 0 || id > 2147483647) {
     res.status(400).json({ error: "ID tidak valid" });
     return;
   }
   try {
-    const siteCondition = req.siteId > 0
-      ? and(eq(tenantsTable.id, id), eq(tenantsTable.siteId, req.siteId))
-      : eq(tenantsTable.id, id);
+    const siteCondition = and(eq(tenantsTable.id, id), siteScope(tenantsTable.siteId, req.siteId));
     const [tenant] = await db
       .select()
       .from(tenantsTable)
@@ -162,7 +170,7 @@ router.get("/tenants/:id", async (req, res) => {
  */
 router.get("/tenants/:id/profile", async (req, res) => {
   const id = Number(req.params.id);
-  if (isNaN(id)) { res.status(400).json({ error: "ID tidak valid" }); return; }
+  if (!Number.isSafeInteger(id) || id <= 0 || id > 2147483647) { res.status(400).json({ error: "ID tidak valid" }); return; }
 
   try {
     // ── 1. Tenant + site name ─────────────────────────────────────────────────
@@ -174,7 +182,7 @@ router.get("/tenants/:id/profile", async (req, res) => {
       })
       .from(tenantsTable)
       .leftJoin(mallSitesTable, eq(tenantsTable.siteId, mallSitesTable.id))
-      .where(eq(tenantsTable.id, id));
+      .where(and(eq(tenantsTable.id, id), siteScope(tenantsTable.siteId, req.siteId)));
 
     if (!rows.length) { res.status(404).json({ error: "Tenant tidak ditemukan" }); return; }
     const { tenant, siteName, siteType } = rows[0];
@@ -183,14 +191,14 @@ router.get("/tenants/:id/profile", async (req, res) => {
     const bookings = await db
       .select()
       .from(tenantBookingsTable)
-      .where(eq(tenantBookingsTable.tenantId, id))
+      .where(and(eq(tenantBookingsTable.tenantId, id), siteScope(tenantBookingsTable.siteId, req.siteId)))
       .orderBy(desc(tenantBookingsTable.startDate));
 
     // ── 3. Invoices ───────────────────────────────────────────────────────────
     const invoices = await db
       .select()
       .from(tenantInvoicesTable)
-      .where(eq(tenantInvoicesTable.tenantId, id))
+      .where(and(eq(tenantInvoicesTable.tenantId, id), siteScope(tenantInvoicesTable.siteId, req.siteId)))
       .orderBy(desc(tenantInvoicesTable.periodStart));
 
     // ── 4. Payments ───────────────────────────────────────────────────────────
@@ -199,6 +207,7 @@ router.get("/tenants/:id/profile", async (req, res) => {
       .from(tenantPaymentsTable)
       .where(and(
         eq(tenantPaymentsTable.tenantId, id),
+        siteScope(tenantPaymentsTable.siteId, req.siteId),
         sql`(${tenantPaymentsTable.isVoided} = false OR ${tenantPaymentsTable.isVoided} IS NULL)`,
       ))
       .orderBy(desc(tenantPaymentsTable.paidAt));
@@ -239,7 +248,7 @@ router.get("/tenants/:id/profile", async (req, res) => {
 
 router.put("/tenants/:id", async (req, res) => {
   const id = Number(req.params.id);
-  if (isNaN(id)) {
+  if (!Number.isSafeInteger(id) || id <= 0 || id > 2147483647) {
     res.status(400).json({ error: "ID tidak valid" });
     return;
   }
@@ -249,11 +258,18 @@ router.put("/tenants/:id", async (req, res) => {
     return;
   }
   try {
-    const [before] = await db.select().from(tenantsTable).where(eq(tenantsTable.id, id));
+    const condition = and(eq(tenantsTable.id, id), siteScope(tenantsTable.siteId, req.siteId));
+    const [before] = await db.select().from(tenantsTable).where(condition);
+    if (!before) { res.status(404).json({ error: "Tenant tidak ditemukan" }); return; }
+    if (!retainsRecordSite(before.siteId, parsed.data.siteId)) {
+      res.status(400).json({ error: "Lokasi tenant tidak dapat diubah melalui edit tenant" });
+      return;
+    }
+    const { siteId: _siteId, ...changes } = parsed.data;
     const [tenant] = await db
       .update(tenantsTable)
-      .set({ ...parsed.data, updatedAt: new Date() })
-      .where(eq(tenantsTable.id, id))
+      .set({ ...changes, updatedAt: new Date() })
+      .where(and(condition, sql`${tenantsTable.siteId} IS NOT DISTINCT FROM ${before.siteId}`))
       .returning();
     if (!tenant) {
       res.status(404).json({ error: "Tenant tidak ditemukan" });
@@ -263,16 +279,13 @@ router.put("/tenants/:id", async (req, res) => {
     // Sync harga sewa ke mall_units jika defaultRentAmount berubah
     const oldRent = Number(before?.defaultRentAmount ?? 0);
     const newRent = Number(parsed.data.defaultRentAmount ?? 0);
-    if (newRent > 0 && newRent !== oldRent) {
+    if (isConcreteSite(tenant.siteId) && newRent > 0 && newRent !== oldRent) {
       try {
         const syncedUnitCodes = new Set<string>();
 
         // ── Jalur 1 (Utama): sync via booth_number tenant (tanpa perlu booking) ──
         if (tenant.boothNumber) {
-          const boothConditions = [eq(mallUnitsTable.unitCode, tenant.boothNumber)];
-          if (tenant.siteId && tenant.siteId > 0) {
-            boothConditions.push(eq(mallUnitsTable.siteId, tenant.siteId));
-          }
+          const boothConditions = [eq(mallUnitsTable.unitCode, tenant.boothNumber), eq(mallUnitsTable.siteId, tenant.siteId)];
           await db
             .update(mallUnitsTable)
             .set({ defaultRentAmount: String(newRent), updatedAt: new Date() })
@@ -288,6 +301,7 @@ router.put("/tenants/:id", async (req, res) => {
           .where(
             and(
               eq(tenantBookingsTable.tenantId, id),
+              eq(tenantBookingsTable.siteId, tenant.siteId),
               inArray(tenantBookingsTable.contractStatus, ["active", "aktif", "expiring_soon"]),
             ),
           )
@@ -295,11 +309,7 @@ router.put("/tenants/:id", async (req, res) => {
           .limit(1);
 
         if (activeBooking?.unitCode && !syncedUnitCodes.has(activeBooking.unitCode)) {
-          const unitSiteId = activeBooking.siteId ?? tenant.siteId;
-          const bookingConditions = [eq(mallUnitsTable.unitCode, activeBooking.unitCode)];
-          if (unitSiteId && unitSiteId > 0) {
-            bookingConditions.push(eq(mallUnitsTable.siteId, unitSiteId));
-          }
+          const bookingConditions = [eq(mallUnitsTable.unitCode, activeBooking.unitCode), eq(mallUnitsTable.siteId, tenant.siteId)];
           await db
             .update(mallUnitsTable)
             .set({ defaultRentAmount: String(newRent), updatedAt: new Date() })
@@ -331,6 +341,39 @@ router.put("/tenants/:id", async (req, res) => {
   }
 });
 
+/** Validate the complete selection before any dependent row is touched. */
+async function deleteScopedTenants(ids: number[], siteId: number) {
+  return db.transaction(async tx => {
+    const condition = and(inArray(tenantsTable.id, ids), siteScope(tenantsTable.siteId, siteId));
+    const selected = await tx.select().from(tenantsTable).where(condition)
+      .orderBy(asc(tenantsTable.id)).for("update");
+    if (selected.length !== ids.length) return { status: "missing" } as const;
+
+    // A historical cross-site dependency must be reconciled, never silently erased.
+    // Owner ALL remains the existing explicitly authorized global scope.
+    if (siteId > 0) {
+      if ((await tx.select({ id: financePaymentEventsTable.id }).from(financePaymentEventsTable)
+          .where(and(inArray(financePaymentEventsTable.tenantId, ids), sql`${financePaymentEventsTable.siteId} IS DISTINCT FROM ${siteId}`)).limit(1)).length > 0) return { status: "conflict" } as const;
+      if ((await tx.select({ id: tenantUserAccessTable.id }).from(tenantUserAccessTable)
+          .where(and(inArray(tenantUserAccessTable.tenantId, ids), sql`${tenantUserAccessTable.siteId} IS DISTINCT FROM ${siteId}`)).limit(1)).length > 0) return { status: "conflict" } as const;
+      if ((await tx.select({ id: tenantPaymentsTable.id }).from(tenantPaymentsTable)
+          .where(and(inArray(tenantPaymentsTable.tenantId, ids), sql`${tenantPaymentsTable.siteId} IS DISTINCT FROM ${siteId}`)).limit(1)).length > 0) return { status: "conflict" } as const;
+      if ((await tx.select({ id: tenantInvoicesTable.id }).from(tenantInvoicesTable)
+          .where(and(inArray(tenantInvoicesTable.tenantId, ids), sql`${tenantInvoicesTable.siteId} IS DISTINCT FROM ${siteId}`)).limit(1)).length > 0) return { status: "conflict" } as const;
+      if ((await tx.select({ id: tenantBookingsTable.id }).from(tenantBookingsTable)
+          .where(and(inArray(tenantBookingsTable.tenantId, ids), sql`${tenantBookingsTable.siteId} IS DISTINCT FROM ${siteId}`)).limit(1)).length > 0) return { status: "conflict" } as const;
+    }
+    await tx.delete(financePaymentEventsTable).where(and(inArray(financePaymentEventsTable.tenantId, ids), siteScope(financePaymentEventsTable.siteId, siteId)));
+    await tx.delete(tenantUserAccessTable).where(and(inArray(tenantUserAccessTable.tenantId, ids), siteScope(tenantUserAccessTable.siteId, siteId)));
+    await tx.delete(tenantPaymentsTable).where(and(inArray(tenantPaymentsTable.tenantId, ids), siteScope(tenantPaymentsTable.siteId, siteId)));
+    await tx.delete(tenantInvoicesTable).where(and(inArray(tenantInvoicesTable.tenantId, ids), siteScope(tenantInvoicesTable.siteId, siteId)));
+    await tx.delete(tenantBookingsTable).where(and(inArray(tenantBookingsTable.tenantId, ids), siteScope(tenantBookingsTable.siteId, siteId)));
+    const deleted = await tx.delete(tenantsTable).where(condition).returning();
+    if (deleted.length !== ids.length) throw new Error("Tenant selection changed");
+    return { status: "deleted", deleted } as const;
+  });
+}
+
 // ─── DELETE /api/tenants/bulk — hapus massal (harus sebelum /:id) ────────────
 // IDs dikirim via query string (?ids=1,2,3) karena Vite proxy tidak selalu
 // meneruskan request body untuk method DELETE.
@@ -339,7 +382,7 @@ router.delete("/tenants/bulk", async (req, res) => {
   let rawIds: unknown;
   const qIds = req.query.ids;
   if (typeof qIds === "string" && qIds.length > 0) {
-    rawIds = qIds.split(",").filter(Boolean);
+    rawIds = qIds.split(",");
   } else if (Array.isArray(qIds)) {
     rawIds = qIds;
   } else {
@@ -351,25 +394,23 @@ router.delete("/tenants/bulk", async (req, res) => {
     return;
   }
 
-  const numIds = (rawIds as unknown[]).map(Number).filter((n) => !isNaN(n) && n > 0);
-  if (numIds.length === 0) {
+  const numIds = parseTenantIds(rawIds);
+  if (!numIds) {
     res.status(400).json({ error: "Tidak ada ID yang valid" });
     return;
   }
 
   try {
-    // Hapus data terkait terlebih dahulu (urutan: child dulu sebelum parent)
-    await db.delete(financePaymentEventsTable).where(inArray(financePaymentEventsTable.tenantId, numIds));
-    await db.delete(tenantUserAccessTable).where(inArray(tenantUserAccessTable.tenantId, numIds));
-    await db.delete(tenantPaymentsTable).where(inArray(tenantPaymentsTable.tenantId, numIds));
-    await db.delete(tenantInvoicesTable).where(inArray(tenantInvoicesTable.tenantId, numIds));
-    await db.delete(tenantBookingsTable).where(inArray(tenantBookingsTable.tenantId, numIds));
-
-    // Hapus tenant
-    const deleted = await db
-      .delete(tenantsTable)
-      .where(inArray(tenantsTable.id, numIds))
-      .returning();
+    const result = await deleteScopedTenants(numIds, req.siteId);
+    if (result.status === "missing") {
+      res.status(404).json({ error: "Satu atau lebih tenant tidak ditemukan pada lokasi aktif" });
+      return;
+    }
+    if (result.status === "conflict") {
+      res.status(409).json({ error: "Data terkait berbeda lokasi; rekonsiliasi diperlukan" });
+      return;
+    }
+    const { deleted } = result;
 
     logAudit(req, {
       action: "bulk_delete_tenant",
@@ -387,30 +428,18 @@ router.delete("/tenants/bulk", async (req, res) => {
 
 router.delete("/tenants/:id", async (req, res) => {
   const id = Number(req.params.id);
-  if (isNaN(id)) {
+  if (!Number.isSafeInteger(id) || id <= 0 || id > 2147483647) {
     res.status(400).json({ error: "ID tidak valid" });
     return;
   }
   try {
-    // Ambil data tenant dulu untuk audit log
-    const [tenant] = await db.select().from(tenantsTable).where(eq(tenantsTable.id, id)).limit(1);
-    if (!tenant) {
-      res.status(404).json({ error: "Tenant tidak ditemukan" });
+    const result = await deleteScopedTenants([id], req.siteId);
+    if (result.status === "missing") { res.status(404).json({ error: "Tenant tidak ditemukan" }); return; }
+    if (result.status === "conflict") {
+      res.status(409).json({ error: "Data terkait berbeda lokasi; rekonsiliasi diperlukan" });
       return;
     }
-
-    // Hapus data terkait terlebih dahulu (urutan: child dulu sebelum parent)
-    await db.delete(financePaymentEventsTable).where(eq(financePaymentEventsTable.tenantId, id));
-    await db.delete(tenantUserAccessTable).where(eq(tenantUserAccessTable.tenantId, id));
-    await db.delete(tenantPaymentsTable).where(eq(tenantPaymentsTable.tenantId, id));
-    await db.delete(tenantInvoicesTable).where(eq(tenantInvoicesTable.tenantId, id));
-    await db.delete(tenantBookingsTable).where(eq(tenantBookingsTable.tenantId, id));
-
-    // Hapus tenant
-    const [deleted] = await db
-      .delete(tenantsTable)
-      .where(eq(tenantsTable.id, id))
-      .returning();
+    const [deleted] = result.deleted;
 
     logAudit(req, {
       action: "delete_tenant",
@@ -429,7 +458,7 @@ router.delete("/tenants/:id", async (req, res) => {
 // ─── PATCH /api/tenants/:id/logo — update logo URL saja ──────────────────────
 router.patch("/tenants/:id/logo", async (req, res) => {
   const id = Number(req.params.id);
-  if (isNaN(id)) {
+  if (!Number.isSafeInteger(id) || id <= 0 || id > 2147483647) {
     res.status(400).json({ error: "ID tidak valid" });
     return;
   }
@@ -445,7 +474,7 @@ router.patch("/tenants/:id/logo", async (req, res) => {
     const [tenant] = await db
       .update(tenantsTable)
       .set({ logoUrl, updatedAt: new Date() })
-      .where(eq(tenantsTable.id, id))
+      .where(and(eq(tenantsTable.id, id), siteScope(tenantsTable.siteId, req.siteId)))
       .returning();
     if (!tenant) {
       res.status(404).json({ error: "Tenant tidak ditemukan" });

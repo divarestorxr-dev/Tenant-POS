@@ -156,4 +156,27 @@ describe("Fase 1 — Halaman Data Tenant (Frontend)", () => {
     expect(await screen.findByText("Rp 2.500.000")).toBeInTheDocument();
   });
 
+  it("requires a concrete location before adding a tenant in Owner ALL mode", async () => {
+    const previousSite = mockUseSite();
+    mockUseSite.mockReturnValue({
+      ...previousSite,
+      activeSite: { id: 0, code: "ALL", name: "Semua", type: "all", status: "active" },
+      activeSiteId: 0,
+    });
+    try {
+      vi.mocked(global.fetch).mockImplementation((url: string) => {
+        if (String(url).includes("/api/auth/me")) {
+          return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(withUser()) } as Response);
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve([]) } as Response);
+      });
+      const DataTenant = (await import("@/pages/data-tenant")).default;
+      renderWithProviders(<DataTenant />, { user: withUser() });
+      expect(await screen.findByRole("button", { name: "Tambah Tenant" })).toBeDisabled();
+      expect(screen.getByText("Pilih lokasi spesifik sebelum menambah tenant.")).toBeInTheDocument();
+    } finally {
+      mockUseSite.mockReturnValue(previousSite);
+    }
+  });
+
 });
