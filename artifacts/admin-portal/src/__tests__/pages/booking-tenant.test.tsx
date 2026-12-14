@@ -90,7 +90,7 @@ describe("Fase 2 — Halaman Booking Tenant (Frontend)", () => {
     renderWithProviders(<BookingTenant />, { user: withUser() });
 
     await waitFor(() => {
-      expect(screen.getAllByText("Toko Maju").length).toBeGreaterThan(0);
+      expect(screen.getByRole("cell", { name: "Toko Maju" })).toBeInTheDocument();
     }, { timeout: 5000 });
   });
 
@@ -112,6 +112,7 @@ describe("Fase 2 — Halaman Booking Tenant (Frontend)", () => {
 
     await waitFor(() => {
       expect(screen.getByText("Kontrak sewa aktif di TOD M1 Bandara")).toBeInTheDocument();
+      expect(screen.getByRole("row", { name: /Toko Maju.*Aktif/ })).toBeInTheDocument();
     }, { timeout: 5000 });
   });
 });

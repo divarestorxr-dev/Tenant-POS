@@ -619,12 +619,18 @@ function VoidPaymentDialog({ payment, candidatePayments, onClose }: {
       if (!r.ok) throw new Error(d.error ?? "Gagal void");
       return d;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["payment-history"] });
-      void queryClient.invalidateQueries({ queryKey: ["tenant-all-payments"] });
-      void queryClient.invalidateQueries({ queryKey: ["tenant-pos-floor-plan"] });
-      void queryClient.invalidateQueries({ queryKey: ["tenant-pos-overview"] });
-      void queryClient.invalidateQueries({ queryKey: ["tenant-invoices-pos"] });
+    onSuccess: async ({ paymentId }) => {
+      // Reflect the committed void even if the history refetch is slow.
+      const update = (rows?: PaymentHistoryItem[]) => rows?.map(row =>
+        row.id === paymentId ? { ...row, isVoided: true, voidReason: reason } : row
+      );
+      const keys = ["payment-history", "tenant-all-payments", "tenant-pos-floor-plan",
+        "tenant-pos-overview", "tenant-invoices-pos", "receipt-history", "pos-daily-report"];
+      await Promise.all(keys.map(key => queryClient.cancelQueries({ queryKey: [key] })));
+      for (const key of ["payment-history", "tenant-all-payments"]) {
+        queryClient.setQueriesData<PaymentHistoryItem[]>({ queryKey: [key] }, update);
+      }
+      await Promise.all(keys.map(key => queryClient.invalidateQueries({ queryKey: [key] })));
       toast({ title: "Void Berhasil", description: `Pembayaran ${payment?.receiptNumber ?? ""} berhasil di-void.` });
       onClose(true);
     },
@@ -701,7 +707,7 @@ function VoidPaymentDialog({ payment, candidatePayments, onClose }: {
         <AlertDialogFooter>
           <AlertDialogCancel disabled={mutation.isPending} onClick={() => onClose(false)}>Batal</AlertDialogCancel>
           <AlertDialogAction
-            onClick={() => mutation.mutate()}
+            onClick={(event) => { event.preventDefault(); mutation.mutate(); }}
             disabled={mutation.isPending || reason.trim().length < 3}
             className="bg-red-600 hover:bg-red-700 text-white"
           >
@@ -1339,14 +1345,7 @@ function DetailPanel({ item, onClose, onProses, onBayarInvoice, currentShiftId }
       {receiptPaymentId !== null && (
         <ModalReceipt paymentId={receiptPaymentId} onClose={() => setReceiptPaymentId(null)} />
       )}
-      <VoidPaymentDialog payment={voidTarget} candidatePayments={paymentHistory.data ?? []} onClose={(voided) => {
-        setVoidTarget(null);
-        if (voided) {
-          void queryClient.invalidateQueries({ queryKey: ["payment-history", item.bookingId] });
-          void queryClient.invalidateQueries({ queryKey: ["tenant-all-payments", item.tenantId] });
-          void queryClient.invalidateQueries({ queryKey: ["tenant-invoices-pos", item.tenantId] });
-        }
-      }} />
+      <VoidPaymentDialog payment={voidTarget} candidatePayments={paymentHistory.data ?? []} onClose={() => setVoidTarget(null)} />
       <RefundPaymentDialog payment={refundTarget} onClose={(refunded) => {
         setRefundTarget(null);
         if (refunded) {
@@ -3193,6 +3192,13 @@ export default function TenantPos() {
   const currentShift = useCurrentShift();
 
   const allItems = floorPlan.data ?? [];
+  useEffect(() => {
+    if (!floorPlan.data) return;
+    setSelected(previous => previous
+      ? floorPlan.data?.find(row => row.id === previous.id && row.tenantId === previous.tenantId) ?? null
+      : null);
+  }, [floorPlan.data]);
+
   const availableAreas = useMemo(() => [...new Set(allItems.map((i) => i.areaName))].sort(), [allItems]);
 
   const filteredItems = useMemo(() => {

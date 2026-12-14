@@ -530,7 +530,7 @@ router.get("/tenant-pos/tenants/:tenantId/payments", async (req, res) => {
         refundAmount: Number(p.refundAmount ?? 0),
         refundReason: p.refundReason,
         refundStatus: p.refundStatus,
-        isManual: p.bookingId === null,
+        isManual: p.bookingId === null && p.invoiceId == null,
       }))
     );
   } catch (err) {
