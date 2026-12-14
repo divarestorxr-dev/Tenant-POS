@@ -86,7 +86,7 @@ describe("Fase 2 — Halaman Booking Tenant (Frontend)", () => {
     renderWithProviders(<BookingTenant />, { user: withUser() });
 
     await waitFor(() => {
-      expect(screen.getByText("Toko Maju")).toBeInTheDocument();
+      expect(screen.getByRole("cell", { name: "Toko Maju" })).toBeInTheDocument();
     }, { timeout: 5000 });
   });
 
@@ -96,7 +96,7 @@ describe("Fase 2 — Halaman Booking Tenant (Frontend)", () => {
     renderWithProviders(<BookingTenant />, { user: withUser() });
 
     await waitFor(() => {
-      expect(screen.getByText("Toko Maju")).toBeInTheDocument();
+      expect(screen.getByRole("row", { name: /Toko Maju.*Aktif/ })).toBeInTheDocument();
     }, { timeout: 5000 });
   });
 });
