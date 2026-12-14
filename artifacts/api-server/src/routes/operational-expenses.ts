@@ -377,8 +377,12 @@ router.post("/operational-expenses", requireAnyRole("owner", "admin", "finance")
   }
 
   const ctxSiteId = (req as unknown as { siteId?: number }).siteId;
-  const rawUserId = (req as unknown as { user?: { id?: unknown } }).user?.id;
-  const userId = rawUserId == null ? null : String(rawUserId);
+  // created_by references users.id, not the OAuth provider subject.
+  const userId = req.user?.dbId;
+  if (!userId) {
+    res.status(401).json({ error: "Identitas pengguna internal tidak tersedia. Silakan login kembali." });
+    return;
+  }
   const data = parsed.data;
 
   const effectiveSiteId = ctxSiteId ?? data.siteId ?? null;
