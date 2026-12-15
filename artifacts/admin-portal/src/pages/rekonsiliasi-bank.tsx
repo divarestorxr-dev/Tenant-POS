@@ -323,13 +323,21 @@ function ActionButtons({
         body: JSON.stringify({}),
       });
       if (!r.ok) { const e = await r.json(); throw new Error(e.error ?? "Gagal sinkronisasi"); }
-      return r.json() as Promise<{ success: boolean; newRows: number; totalRows: number; skipped: number; autoMatched: number }>;
+      return r.json() as Promise<{ success: boolean; newRows: number; totalRows: number; skipped: number; autoMatched: number; matchingFailed?: number; error?: string }>;
     },
     onSuccess: (data) => {
-      toast({
-        title: "Sinkronisasi berhasil",
-        description: `${data.newRows} baris baru diimpor (${data.skipped} dilewati, ${data.autoMatched} auto-matched).`,
-      });
+      if (!data.success) {
+        toast({
+          title: "Sinkronisasi belum selesai",
+          description: data.error ?? `${data.newRows} baris baru tersimpan; pencocokan ${data.matchingFailed ?? 0} mutasi gagal.`,
+          variant: "destructive",
+        });
+      } else {
+        toast({
+          title: "Sinkronisasi berhasil",
+          description: `${data.newRows} baris baru diimpor (${data.skipped} dilewati, ${data.autoMatched} auto-matched).`,
+        });
+      }
       qc.invalidateQueries({ queryKey: ["bank-mutations"] });
       qc.invalidateQueries({ queryKey: ["bank-kpi"] });
       qc.invalidateQueries({ queryKey: ["bank-rekon-sync-config"] });
