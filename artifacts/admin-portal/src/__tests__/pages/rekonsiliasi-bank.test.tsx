@@ -1,12 +1,16 @@
 import React from "react";
-import { describe, it, expect, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { screen, waitFor, fireEvent } from "@testing-library/react";
 import { renderWithProviders, withUser } from "@/test/render-utils";
 import RekonsiliasiBank from "@/pages/rekonsiliasi-bank";
 
 vi.mock("@/contexts/site-context", () => ({
   useSite: () => ({ activeSite: { id: 1, code: "TOD_M1_BANDARA", companyName: "QA company" } }),
 }));
+
+const toast = vi.hoisted(() => vi.fn());
+vi.mock("@/hooks/use-toast", () => ({ useToast: () => ({ toast }) }));
+beforeEach(() => { toast.mockClear(); });
 
 const response = (body: unknown, status = 200) => ({
   ok: status >= 200 && status < 300,
@@ -29,6 +33,29 @@ function mockReads(mutations: unknown, status = 200, kpiStatus = 200) {
 }
 
 describe("Rekonsiliasi Bank", () => {
+  it("warns about partial matching failure even when the imported rows were committed", async () => {
+    mockReads([]);
+    const readMock = vi.mocked(global.fetch).getMockImplementation()!;
+    vi.mocked(global.fetch).mockImplementation(async (url, options) => {
+      if (String(url).includes("/sync-now")) {
+        return response({ success: false, newRows: 3, totalRows: 3, skipped: 0, autoMatched: 2, matchingFailed: 1,
+          error: "3 baris baru tersimpan; pencocokan 1 mutasi gagal." });
+      }
+      return readMock(url, options);
+    });
+    const { queryClient } = renderWithProviders(<RekonsiliasiBank />, { user: withUser() });
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    await screen.findByText("Belum ada mutasi bank.");
+    fireEvent.click(screen.getByRole("button", { name: "Sinkron dari Sheet Sekarang" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Sinkronisasi belum selesai",
+      description: "3 baris baru tersimpan; pencocokan 1 mutasi gagal.",
+      variant: "destructive",
+    })));
+    expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Sinkronisasi berhasil" }));
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["bank-mutations"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["bank-rekon-sync-config"] });
+  });
   it("shows a recoverable error on HTTP failure rather than trying to map an error object", async () => {
     mockReads({ error: "Pilih company yang valid" }, 400, 400);
     renderWithProviders(<RekonsiliasiBank />, {user: withUser()});
