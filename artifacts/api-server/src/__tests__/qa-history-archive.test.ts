@@ -97,10 +97,18 @@ describe("historical test journal and payment event retention (disposable fixtur
     const r=await read(sql`SELECT payment_status FROM finance_payment_events WHERE id=${normalEvent}`);
     expect(r[0].payment_status).toBe("confirmed");
   });
+  it("loads mutation list using the Owner's authorized selected site", async()=>{
+    const r=await scoped("/api/bank-reconciliation/mutations");
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(Array.isArray(r.body)).toBe(true);
+  });
   it("keeps an archived event out of reconciliation writes",async()=>{
     const row=(await read(sql`INSERT INTO bank_mutations(transaction_date,description,normalized_description,amount,direction,mutation_key,status,company_id,site_id)
       VALUES('2026-12-01',${prefix},${prefix},999,'IN',${prefix},'unmatched',${company},${site}) RETURNING id`))[0];
     mutationId=Number(row.id);
+    const siteList=await scoped("/api/bank-reconciliation/mutations");
+    expect(siteList.status, JSON.stringify(siteList.body)).toBe(200);
+    expect(siteList.body).toEqual(expect.arrayContaining([expect.objectContaining({id:mutationId,siteId:site,companyId:company})]));
     const route="/api/bank-reconciliation/"+mutationId;
     const rejected=await owner.post(route+"/manual-match").set("x-site-id",String(site)).set("x-company-id",String(company)).send({candidateType:"payment_event",candidateId:archivedEvent});
     expect(rejected.status).toBe(409);
