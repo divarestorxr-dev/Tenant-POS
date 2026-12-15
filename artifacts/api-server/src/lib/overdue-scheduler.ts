@@ -438,8 +438,8 @@ function formatPeriodLabel(
 
 /**
  * Buat invoice bulanan untuk semua booking aktif yang belum punya invoice bulan ini.
- * Fungsi ini idempotent — aman dipanggil setiap hari karena createAllInvoicesForBooking
- * menggunakan ON CONFLICT DO NOTHING (tidak duplikat invoice yang sudah ada).
+ * Fungsi ini idempotent — generator mengunci booking saat memeriksa dan
+ * menyimpan periode tagihan, serta melewati invoice yang sudah ada.
  * @returns Jumlah invoice baru yang berhasil dibuat.
  */
 async function runMonthlyInvoiceGeneration(): Promise<number> {
