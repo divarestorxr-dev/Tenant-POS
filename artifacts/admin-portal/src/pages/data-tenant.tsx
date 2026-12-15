@@ -654,6 +654,10 @@ export default function DataTenant() {
   }
 
   function openAdd() {
+    if (activeSiteId === null || activeSiteId <= 0) {
+      toast({ title: "Pilih lokasi", description: "Pilih lokasi spesifik sebelum menambah tenant.", variant: "destructive" });
+      return;
+    }
     setEditTarget(null);
     setForm(EMPTY_FORM);
     setLogoFile(null);
@@ -715,6 +719,11 @@ export default function DataTenant() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+
+    if (!editTarget && (activeSiteId === null || activeSiteId <= 0)) {
+      toast({ title: "Pilih lokasi", description: "Pilih lokasi spesifik sebelum menambah tenant.", variant: "destructive" });
+      return;
+    }
 
     if (!form.businessName.trim()) {
       toast({ title: "Validasi Gagal", description: "Nama usaha wajib diisi.", variant: "destructive" });
@@ -910,10 +919,15 @@ export default function DataTenant() {
               : "Daftar seluruh tenant yang terdaftar."}
           </p>
         </div>
-        <Button onClick={openAdd} className="gap-2">
-          <Plus className="h-4 w-4" />
-          Tambah Tenant
-        </Button>
+        <div className="flex flex-col items-start gap-1 sm:items-end">
+          <Button onClick={openAdd} className="gap-2" disabled={activeSiteId === null || activeSiteId <= 0}>
+            <Plus className="h-4 w-4" />
+            Tambah Tenant
+          </Button>
+          {activeSiteId === 0 && (
+            <p className="text-xs text-muted-foreground">Pilih lokasi spesifik sebelum menambah tenant.</p>
+          )}
+        </div>
       </div>
 
       {/* Summary */}
