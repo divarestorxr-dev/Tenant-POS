@@ -219,6 +219,39 @@ describe("Fase 3 — Halaman Invoice Tenant (Frontend)", () => {
   });
 
 
+  it("allows guarded cancellation of an unpaid future invoice via POST rather than deletion", async () => {
+    const future = { ...mockInvoices[0], id: 401, invoiceNumber: "INV-FUTURE-CANCEL-001", periodStart: "2099-10-01", periodEnd: "2099-10-31", status: "unpaid", paidAmount: "0" };
+    setupMock([future]);
+    const TenantInvoices = (await import("@/pages/tenant-invoices")).default;
+    renderInvoicePage(TenantInvoices);
+    const row = within((await screen.findByText(future.invoiceNumber)).closest("tr")!);
+    expect(row.getByText("Akan Datang")).toBeInTheDocument();
+    expect(row.queryByRole("button", { name: "Bayar", exact: true })).not.toBeInTheDocument();
+    expect(row.queryByRole("button", { name: "Kirim Link", exact: true })).not.toBeInTheDocument();
+    expect(row.queryByRole("button", { name: "Salin Link", exact: true })).not.toBeInTheDocument();
+    fireEvent.click(row.getByRole("button", { name: "Batalkan", exact: true }));
+    const dialog = await screen.findByRole("dialog", { name: "Batalkan Invoice" });
+    expect(within(dialog).getByText(future.invoiceNumber)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Ya, Batalkan" }));
+    await waitFor(() => expect(vi.mocked(global.fetch).mock.calls.some(([url, options]) => String(url).endsWith("/api/tenant-invoices/401/cancel") && options?.method === "POST")).toBe(true));
+    expect(vi.mocked(global.fetch).mock.calls.some(([, options]) => options?.method === "DELETE")).toBe(false);
+  });
+
+  it("does not expose cancellation for paid, partially paid, or cancelled invoices", async () => {
+    const invoices = [
+      { ...mockInvoices[1], id: 402, invoiceNumber: "INV-PAID-GUARD" },
+      { ...mockInvoices[0], id: 403, invoiceNumber: "INV-PARTIAL-GUARD", status: "partial", paidAmount: "1000000" },
+      { ...mockInvoices[0], id: 404, invoiceNumber: "INV-CANCELLED-GUARD", status: "cancelled" },
+    ];
+    setupMock(invoices);
+    const TenantInvoices = (await import("@/pages/tenant-invoices")).default;
+    renderInvoicePage(TenantInvoices);
+    for (const invoice of invoices) {
+      const row = within((await screen.findByText(invoice.invoiceNumber)).closest("tr")!);
+      expect(row.queryByRole("button", { name: "Batalkan", exact: true })).not.toBeInTheDocument();
+    }
+  });
+
   it("invoice cancelled ditampilkan sebagai bukan piutang walau nilai historis outstanding masih tersimpan", async () => {
     const invoices = [{
       ...mockInvoices[0],

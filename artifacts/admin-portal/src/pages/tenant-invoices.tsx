@@ -2511,7 +2511,7 @@ export default function TenantInvoices() {
                           <Button size="sm" variant="ghost" className="h-7 w-7 p-0" title="Print" onClick={() => { void viewOrPrintInvoice(inv, "print"); }}>
                             <Printer className="h-3.5 w-3.5" />
                           </Button>
-                          {!isFuturePeriod && inv.status !== "paid" && inv.status !== "cancelled" && (
+                          {inv.status !== "paid" && inv.status !== "cancelled" && Number(inv.paidAmount) === 0 && (
                             <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-destructive hover:text-destructive" title="Batalkan" onClick={() => setCancelTarget(inv)}>
                               <X className="h-3.5 w-3.5" />
                             </Button>
