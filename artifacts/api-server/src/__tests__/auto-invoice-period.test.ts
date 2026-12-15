@@ -67,6 +67,15 @@ describe("automatic invoice generation in the isolated test database", () => {
     expect(await periods()).toHaveLength(3);
   });
 
+  it("serializes two automatic runs for the same booking without duplicate periods", async () => {
+    const { opts, periods } = await bookingFixture();
+    const [first, second] = await Promise.all([
+      createAllInvoicesForBooking(opts), createAllInvoicesForBooking(opts),
+    ]);
+    expect(first.length + second.length).toBe(3);
+    expect(await periods()).toHaveLength(3);
+  });
+
   it("skips new periods overlapping an active historical invoice but allows adjacent periods", async () => {
     const { tenant, booking, opts, periods } = await bookingFixture();
     await createTestInvoice(tenant.id, booking.id, {

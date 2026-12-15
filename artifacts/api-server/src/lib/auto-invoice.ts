@@ -154,7 +154,16 @@ async function insertOneInvoice(opts: {
   for (let attempt = 0; attempt < 3; attempt++) {
     const invoiceNumber = await generateInvoiceNumber(siteId);
     try {
-      const insertResult = await db.execute(sql`
+      const id = await db.transaction(async (tx) => {
+        // Serialize automatic writers for the same booking. The deployed
+        // schema does not necessarily contain a booking/period unique index.
+        const locked = await tx.execute(sql`
+          SELECT id FROM tenant_bookings WHERE id = ${bookingId} FOR UPDATE
+        `);
+        if (!(locked as unknown as { rows: { id: number }[] }).rows.length) {
+          throw new Error("Booking untuk invoice otomatis tidak ditemukan");
+        }
+        const insertResult = await tx.execute(sql`
         INSERT INTO tenant_invoices (
           site_id, tenant_id, booking_id, unit_code,
           invoice_number, period_start, period_end, due_date,
@@ -173,14 +182,19 @@ async function insertOneInvoice(opts: {
         WHERE NOT EXISTS (
           SELECT 1 FROM tenant_invoices existing
           WHERE existing.booking_id = ${bookingId}
-            AND existing.status <> 'cancelled'
-            AND existing.period_start <= ${periodEndStr}::date
-            AND existing.period_end >= ${periodStartStr}::date
+            AND (
+              existing.period_start = ${periodStartStr}::date
+              OR (
+                existing.status <> 'cancelled'
+                AND existing.period_start <= ${periodEndStr}::date
+                AND existing.period_end >= ${periodStartStr}::date
+              )
+            )
         )
-        ON CONFLICT (booking_id, period_start) WHERE booking_id IS NOT NULL DO NOTHING
         RETURNING id
-      `);
-      const id = (insertResult as unknown as { rows: { id: number }[] }).rows[0]?.id ?? null;
+        `);
+        return (insertResult as unknown as { rows: { id: number }[] }).rows[0]?.id ?? null;
+      });
       if (id) {
         logger.info(
           `[auto-invoice] Invoice ${invoiceNumber} (${periodStartStr}) dibuat (bookingId=${bookingId}, total=${totalAmount})`,
