@@ -1081,7 +1081,7 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
         paidAmount: "0",
         outstandingAmount: outstandingStr,
         status: new Date(dueDateStr) < now ? "overdue" : "unpaid",
-        notes: (req.body as Record<string, unknown>).notes as string ?? null,
+        notes: typeof req.body?.notes === "string" ? req.body.notes : null,
       },
       req.siteId > 0 ? req.siteId : undefined,
     );
