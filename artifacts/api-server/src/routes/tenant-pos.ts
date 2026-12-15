@@ -182,7 +182,15 @@ router.get("/tenant-pos/floor-plan", async (req, res) => {
         bookingStatus: tenantBookingsTable.bookingStatus,
         dueDate: tenantBookingsTable.dueDate,
         periodLabel: tenantBookingsTable.periodLabel,
-        unitStatus: mallUnitsTable.status,
+        // Do not infer occupancy from blank, unmatched or ambiguous booth codes.
+        // The same code in a different site is not a match.
+        unitStatus: sql<string | null>`(
+          SELECT CASE WHEN count(*) = 1 THEN min(${mallUnitsTable.status}) ELSE NULL END
+          FROM ${mallUnitsTable}
+          WHERE ${mallUnitsTable.siteId} = ${tenantsTable.siteId}
+            AND ${mallUnitsTable.unitCode} = ${tenantsTable.boothNumber}
+            AND nullif(btrim(${tenantsTable.boothNumber}), '') IS NOT NULL
+        )`,
       })
       .from(tenantsTable)
       .leftJoin(
@@ -190,13 +198,6 @@ router.get("/tenant-pos/floor-plan", async (req, res) => {
         and(
           eq(tenantBookingsTable.tenantId, tenantsTable.id),
           sql`${tenantBookingsTable.bookingStatus} IN ('aktif', 'active')`
-        )
-      )
-      .leftJoin(
-        mallUnitsTable,
-        and(
-          eq(mallUnitsTable.unitCode, tenantsTable.boothNumber),
-          siteId > 0 ? eq(mallUnitsTable.siteId, siteId) : undefined
         )
       )
       .where(tenantSiteFilter)
@@ -330,7 +331,7 @@ router.get("/tenant-pos/floor-plan", async (req, res) => {
       }])
     );
 
-    const result = rows.map((row: typeof rows[number], idx: number) => {
+    const result = rows.map((row: typeof rows[number]) => {
       // Status POS mengutamakan invoice yang sudah memasuki periodenya.
       // Invoice future tidak membuat tenant menjadi utang/belum bayar.
       const openStat = invoiceCountMap.get(row.tenantId);
@@ -354,7 +355,7 @@ router.get("/tenant-pos/floor-plan", async (req, res) => {
       }
 
       return {
-        id: `${row.areaName.replace(/\s+/g, "-").toUpperCase()}-${String(idx + 1).padStart(2, "0")}`,
+        id: `tenant-${row.tenantId}-booking-${row.bookingId ?? "none"}`,
         tenantId: row.tenantId,
         bookingId: row.bookingId ?? null,
         businessName: row.businessName,
@@ -362,7 +363,7 @@ router.get("/tenant-pos/floor-plan", async (req, res) => {
         email: row.email ?? null,
         phone: row.phone ?? null,
         category: row.category ?? null,
-        boothNumber: row.boothNumber ?? `T-${String(idx + 1).padStart(3, "0")}`,
+        boothNumber: row.boothNumber?.trim() ? row.boothNumber : "",
         areaName: row.areaName,
         startDate: row.startDate ?? null,
         endDate: row.endDate ?? null,
