@@ -12,6 +12,8 @@ import { sseBroker } from "../lib/sse-broker";
 import { isAllowedPublicStorageUrl } from "../lib/supabase-storage";
 import { siteScope, newRecordSite, retainsRecordSite, isConcreteSite, parseTenantIds } from "../lib/tenant-site-scope";
 
+import { getSiteCompanyMapping, retainsRecordCompany } from "../lib/tenant-company-relation";
+
 const router: IRouter = Router();
 
 router.use("/tenants", requireAnyRole("owner", "admin"));
@@ -108,24 +110,19 @@ router.post("/tenants", async (req, res) => {
     return;
   }
   try {
-    const [site] = await db.select({ id: mallSitesTable.id }).from(mallSitesTable)
-      .where(eq(mallSitesTable.id, siteId)).limit(1);
+    const site = await getSiteCompanyMapping(siteId);
     if (!site) { res.status(404).json({ error: "Site tidak ditemukan" }); return; }
-    // Auto-assign company_id dari site jika belum diset
-    let companyId = parsed.data.companyId ?? null;
-    if (!companyId && parsed.data.siteId) {
-      const rows = await db.execute<{ company_id: number }>(sql`
-        SELECT c.id AS company_id
-        FROM mall_sites ms
-        JOIN companies c ON c.id = ms.company_id
-        WHERE ms.id = ${parsed.data.siteId}
-        LIMIT 1
-      `);
-      if (rows.rows?.[0]?.company_id) companyId = rows.rows[0].company_id;
+    if (site.companyId == null) {
+      res.status(409).json({ error: "Perusahaan belum ditetapkan pada master lokasi" });
+      return;
+    }
+    if (parsed.data.companyId != null && parsed.data.companyId !== site.companyId) {
+      res.status(400).json({ error: "Perusahaan tenant tidak sesuai master lokasi" });
+      return;
     }
     const [tenant] = await db
       .insert(tenantsTable)
-      .values({ ...parsed.data, companyId: companyId ?? parsed.data.companyId })
+      .values({ ...parsed.data, companyId: site.companyId })
       .returning();
     logAudit(req, {
       action: "create_tenant",
@@ -265,7 +262,11 @@ router.put("/tenants/:id", async (req, res) => {
       res.status(400).json({ error: "Lokasi tenant tidak dapat diubah melalui edit tenant" });
       return;
     }
-    const { siteId: _siteId, ...changes } = parsed.data;
+    if (!retainsRecordCompany(before.companyId, parsed.data.companyId)) {
+      res.status(400).json({ error: "Relasi perusahaan tenant memerlukan rekonsiliasi terpisah" });
+      return;
+    }
+    const { siteId: _siteId, companyId: _companyId, ...changes } = parsed.data;
     const [tenant] = await db
       .update(tenantsTable)
       .set({ ...changes, updatedAt: new Date() })

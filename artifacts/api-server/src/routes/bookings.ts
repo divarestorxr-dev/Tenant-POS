@@ -27,6 +27,8 @@ import { z } from "zod";
 import { createAllInvoicesForBooking, countContractBillingPeriods } from "../lib/auto-invoice";
 import { runInvoiceNotificationCheck } from "../lib/overdue-scheduler";
 
+import { getSiteCompanyMapping, retainsRecordCompany } from "../lib/tenant-company-relation";
+
 const router: IRouter = Router();
 
 router.use("/bookings", requireAnyRole("owner", "admin", "finance"));
@@ -50,6 +52,7 @@ function coerceNumericFields(body: Record<string, unknown>): Record<string, unkn
 const bookingSelect = {
   id: tenantBookingsTable.id,
   siteId: tenantBookingsTable.siteId,
+  companyId: tenantBookingsTable.companyId,
   tenantId: tenantBookingsTable.tenantId,
   tenantName: tenantsTable.businessName,
   boothNumber: tenantsTable.boothNumber,
@@ -297,7 +300,7 @@ router.post("/bookings", async (req, res) => {
 
   const autoOrderNumber = `ORD-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
   try {
-    const [tenant] = await db.select({ siteId: tenantsTable.siteId }).from(tenantsTable)
+    const [tenant] = await db.select({ siteId: tenantsTable.siteId, companyId: tenantsTable.companyId }).from(tenantsTable)
       .where(and(eq(tenantsTable.id, parsed.data.tenantId), siteScope(tenantsTable.siteId, req.siteId))).limit(1);
     if (!tenant) { res.status(404).json({ error: "Tenant tidak ditemukan pada lokasi aktif" }); return; }
     const siteId = newRecordSite(req.siteId, parsed.data.siteId ?? tenant.siteId);
@@ -305,9 +308,20 @@ router.post("/bookings", async (req, res) => {
       res.status(400).json({ error: "Lokasi booking harus sama dengan lokasi tenant" });
       return;
     }
+    const site = await getSiteCompanyMapping(siteId);
+    if (!site || site.companyId == null) {
+      res.status(409).json({ error: "Perusahaan belum ditetapkan pada master lokasi" });
+      return;
+    }
+    if ((parsed.data.companyId != null && parsed.data.companyId !== site.companyId)
+        || (tenant.companyId != null && tenant.companyId !== site.companyId)) {
+      res.status(400).json({ error: "Perusahaan booking tidak sesuai master lokasi" });
+      return;
+    }
     const data = {
       ...parsed.data,
       siteId,
+      companyId: site.companyId,
       orderNumber: parsed.data.orderNumber?.trim() || autoOrderNumber,
     };
 
@@ -496,7 +510,12 @@ router.put("/bookings/:id", async (req, res) => {
       .where(and(eq(tenantsTable.id, parsed.data.tenantId), eq(tenantsTable.siteId, siteId))).limit(1);
     if (!tenant) { res.status(404).json({ error: "Tenant tidak ditemukan pada lokasi kontrak" }); return; }
 
-    const data = { ...parsed.data, siteId };
+    if (!retainsRecordCompany(before.companyId, parsed.data.companyId)) {
+      res.status(400).json({ error: "Relasi perusahaan booking memerlukan rekonsiliasi terpisah" });
+      return;
+    }
+    const { companyId: _companyId, ...changes } = parsed.data;
+    const data = { ...changes, siteId };
     if (data.unitCode && data.startDate && data.endDate) {
       const hasOverlap = await checkUnitOverlap(data.unitCode, data.startDate, data.endDate, siteId, id);
       if (hasOverlap) {
