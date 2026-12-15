@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { makeAuthAgent } from "./helpers/agent";
 import { db } from "@workspace/db";
-import { tenantInvoicesTable } from "@workspace/db/schema";
+import { tenantInvoicesTable, tenantPaymentsTable } from "@workspace/db/schema";
 import { eq } from "drizzle-orm";
 import { createAllInvoicesForBooking } from "../lib/auto-invoice";
 import {
@@ -344,6 +344,73 @@ describe("Fase 3 — Invoice / Tagihan", () => {
 
       const res = await owner.post(`/api/tenant-invoices/${invoice.id}/cancel`);
       expect(res.status).toBe(409);
+    });
+
+    it("serializes invoice cancellation with concurrent payment", async () => {
+      const tenant = await createTestTenant();
+      const booking = await createTestBooking(tenant.id);
+      const invoice = await createTestInvoice(tenant.id, booking.id, {
+        periodStart: "2026-01-01", periodEnd: "2026-01-31",
+        rentAmount: "5000000", subtotal: "5000000", totalAmount: "5000000",
+        paidAmount: "0", outstandingAmount: "5000000", status: "unpaid",
+      });
+      const [cancel, pay] = await Promise.all([
+        owner.post(`/api/tenant-invoices/${invoice.id}/cancel`),
+        owner.post(`/api/tenant-invoices/${invoice.id}/payment`).send({
+          amountPaid: 1000000, paymentMethod: "transfer",
+        }),
+      ]);
+      expect([200, 409]).toContain(cancel.status);
+      expect([201, 409]).toContain(pay.status);
+      expect(Number(cancel.status === 200) + Number(pay.status === 201)).toBe(1);
+      const [row] = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.id, invoice.id));
+      const payments = await db.select().from(tenantPaymentsTable).where(eq(tenantPaymentsTable.invoiceId, invoice.id));
+      if (cancel.status === 200) {
+        expect(row.status).toBe("cancelled");
+        expect(Number(row.paidAmount)).toBe(0);
+        expect(payments).toHaveLength(0);
+      } else {
+        expect(row.status).toBe("partial");
+        expect(Number(row.paidAmount)).toBe(1000000);
+        expect(payments).toHaveLength(1);
+      }
+    });
+
+    it("cannot reactivate a cancelled invoice through concurrent recalculation", async () => {
+      const tenant = await createTestTenant();
+      const booking = await createTestBooking(tenant.id);
+      const invoice = await createTestInvoice(tenant.id, booking.id, {
+        rentAmount: "800000300000", subtotal: "800000300000", totalAmount: "800000300000",
+        paidAmount: "0", outstandingAmount: "800000300000", status: "unpaid",
+      });
+      const [cancel, recalculate] = await Promise.all([
+        owner.post(`/api/tenant-invoices/${invoice.id}/cancel`),
+        owner.post(`/api/tenant-invoices/${invoice.id}/recalculate`),
+      ]);
+      expect(cancel.status).toBe(200);
+      expect([200, 409]).toContain(recalculate.status);
+      const [row] = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.id, invoice.id));
+      expect(row.status).toBe("cancelled");
+      expect(Number(row.totalAmount)).toBe(800000300000);
+      expect(Number(row.outstandingAmount)).toBe(800000300000);
+      const after = await owner.post(`/api/tenant-invoices/${invoice.id}/recalculate`);
+      expect(after.status).toBe(409);
+    });
+
+    it("requires the dedicated guarded cancellation route instead of PATCH status", async () => {
+      const tenant = await createTestTenant();
+      const booking = await createTestBooking(tenant.id);
+      const invoice = await createTestInvoice(tenant.id, booking.id, {
+        totalAmount: "5000000", paidAmount: "1000000",
+        outstandingAmount: "4000000", status: "partial",
+      });
+      const patch = await owner.patch(`/api/tenant-invoices/${invoice.id}`).send({ status: "cancelled" });
+      expect(patch.status).toBe(409);
+      const cancel = await owner.post(`/api/tenant-invoices/${invoice.id}/cancel`);
+      expect(cancel.status).toBe(409);
+      const [row] = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.id, invoice.id));
+      expect(row.status).toBe("partial");
+      expect(Number(row.paidAmount)).toBe(1000000);
     });
 
     it("invoice cancelled tidak dapat dihapus atau menghasilkan payment link", async () => {
