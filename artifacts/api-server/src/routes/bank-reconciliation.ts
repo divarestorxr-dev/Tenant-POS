@@ -48,13 +48,13 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 
 // Scope context + write-guard to bank-reconciliation prefix only so that
 // other routers (e.g. /tenant-pos/payments) mounted after this one are NOT
 // inadvertently intercepted.
-// These two financial reads are reached before the ordinary site middleware
+// These financial reads are reached before the ordinary site middleware
 // in routes/index.ts. Resolve an explicitly selected site for staff/Owner
 // through the existing authorization check before deriving company scope.
 // Keep company-only clients and tenant portal context unchanged.
 router.use("/bank-reconciliation", (req, res, next) => {
   const siteRead = req.method === "GET" &&
-    (req.path === "/journal-entries" || req.path === "/kpi");
+    (req.path === "/journal-entries" || req.path === "/kpi" || req.path === "/mutations");
   if (siteRead && req.user?.role !== "tenant_user" &&
       (req.headers["x-site-id"] != null || req.headers["x-site-code"] != null || req.query.siteId != null)) {
     return siteContext(req, res, next);
