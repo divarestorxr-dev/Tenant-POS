@@ -93,4 +93,39 @@ jobs:
             echo 'Forbidden runtime credential artifact found after build.' >&2
             exit 1
           fi
-
+      - name: Stage DEV build candidate
+        if: github.ref == 'refs/heads/develop' || (github.event_name == 'pull_request' && github.base_ref == 'develop')
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist=artifacts/api-server/dist
+          stage="$RUNNER_TEMP/tenant-pos-dev-candidate"
+          test -s "$dist/index.mjs"
+          test -s "$dist/public/index.html"
+          if find "$dist" -type l -print -quit | grep -q .; then
+            echo 'Unexpected symlink in build output.' >&2
+            exit 1
+          fi
+          if find "$dist" -type f \( -name '.env*' -o -name '*.pem' -o -name '*.key' -o -name '*service-account*.json' -o -name '.hostinger-runtime-env.json' -o -name 'secret.bin' -o -name 'secret.enc' \) -print -quit | grep -q .; then
+            echo 'Unexpected credential-like file in candidate; refusing to package.' >&2
+            exit 1
+          fi
+          if grep -rI -q -E -- '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----|"private_key"[[:space:]]*:[[:space:]]*"-----BEGIN' "$dist"; then
+            echo 'Private key marker in build output; refusing to package.' >&2
+            exit 1
+          fi
+          mkdir -p "$stage"
+          tar -czf "$stage/tenant-pos-dev-dist.tar.gz" -C artifacts/api-server dist
+          printf 'commit=%s\n' "$GITHUB_SHA" > "$stage/source-commit.txt"
+          (cd "$stage" && sha256sum tenant-pos-dev-dist.tar.gz > SHA256SUMS)
+      - name: Publish verified DEV build candidate
+        if: github.ref == 'refs/heads/develop' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: tenant-pos-dev-dist-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/tenant-pos-dev-candidate/tenant-pos-dev-dist.tar.gz
+            ${{ runner.temp }}/tenant-pos-dev-candidate/source-commit.txt
+            ${{ runner.temp }}/tenant-pos-dev-candidate/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
