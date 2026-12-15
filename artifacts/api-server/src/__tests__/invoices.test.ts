@@ -1,5 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { makeAuthAgent } from "./helpers/agent";
+import { db } from "@workspace/db";
+import { tenantInvoicesTable } from "@workspace/db/schema";
+import { eq } from "drizzle-orm";
+import { createAllInvoicesForBooking } from "../lib/auto-invoice";
 import {
   createTestTenant,
   createTestBooking,
@@ -147,6 +151,81 @@ describe("Fase 3 — Invoice / Tagihan", () => {
       expect(edit.body.error).toContain("tumpang tindih");
       const noteOnly = await owner.patch(`/api/tenant-invoices/${adjacent.body.id}`).send({ notes: "QA note" });
       expect(noteOnly.status).toBe(200);
+    });
+
+    it("serializes two overlapping manual creates for the same booking", async () => {
+      const tenant = await createTestTenant();
+      const booking = await createTestBooking(tenant.id);
+      const base = { tenantId: tenant.id, bookingId: booking.id, rentAmount: "8000000" };
+      const results = await Promise.all([
+        owner.post("/api/tenant-invoices").send({ ...base, periodStart: "2027-01-01", periodEnd: "2027-01-31" }),
+        owner.post("/api/tenant-invoices").send({ ...base, periodStart: "2027-01-15", periodEnd: "2027-02-15" }),
+      ]);
+      expect(results.map(r => r.status).sort()).toEqual([201, 409]);
+      const rows = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.bookingId, booking.id));
+      expect(rows).toHaveLength(1);
+    });
+
+    it("serializes a manual create with an automatic generator for the same booking", async () => {
+      const tenant = await createTestTenant();
+      const booking = await createTestBooking(tenant.id, {
+        startDate: "2027-01-01", endDate: "2027-01-31", billingCycle: "monthly",
+      });
+      const [manual, autoIds] = await Promise.all([
+        owner.post("/api/tenant-invoices").send({
+          tenantId: tenant.id, bookingId: booking.id, rentAmount: "8000000",
+          periodStart: "2027-01-15", periodEnd: "2027-01-31",
+        }),
+        createAllInvoicesForBooking({
+          bookingId: booking.id, siteId: booking.siteId!, tenantId: tenant.id,
+          unitCode: booking.unitCode, rentAmount: 8000000,
+          startDate: "2027-01-01", endDate: "2027-01-31", durationMonths: 1,
+          serviceChargeAmount: 0, electricityChargeAmount: 0, waterChargeAmount: 0,
+          otherChargeAmount: 0, trashChargeAmount: 0,
+        }),
+      ]);
+      expect([201, 409]).toContain(manual.status);
+      expect(Number(manual.status === 201) + autoIds.length).toBe(1);
+      const rows = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.bookingId, booking.id));
+      expect(rows).toHaveLength(1);
+    });
+
+    it("serializes a period edit with a conflicting manual create", async () => {
+      const tenant = await createTestTenant();
+      const booking = await createTestBooking(tenant.id);
+      const existing = await createTestInvoice(tenant.id, booking.id, {
+        periodStart: "2027-01-01", periodEnd: "2027-01-31",
+      });
+      const [edit, create] = await Promise.all([
+        owner.patch(`/api/tenant-invoices/${existing.id}`).send({
+          periodStart: "2027-02-01", periodEnd: "2027-02-28",
+        }),
+        owner.post("/api/tenant-invoices").send({
+          tenantId: tenant.id, bookingId: booking.id, rentAmount: "8000000",
+          periodStart: "2027-02-15", periodEnd: "2027-03-15",
+        }),
+      ]);
+      expect([200, 409]).toContain(edit.status);
+      expect([201, 409]).toContain(create.status);
+      expect(Number(edit.status === 200) + Number(create.status === 201)).toBe(1);
+    });
+
+    it("serializes the generate-from-booking route with a manual create", async () => {
+      const tenant = await createTestTenant();
+      const booking = await createTestBooking(tenant.id, { billingCycle: "monthly" });
+      const now = new Date();
+      const start = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
+      const end = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().slice(0, 10);
+      const results = await Promise.all([
+        owner.post(`/api/tenant-invoices/generate-from-booking/${booking.id}`),
+        owner.post("/api/tenant-invoices").send({
+          tenantId: tenant.id, bookingId: booking.id, rentAmount: "8000000",
+          periodStart: start, periodEnd: end,
+        }),
+      ]);
+      expect(results.map(r => r.status).sort()).toEqual([201, 409]);
+      const rows = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.bookingId, booking.id));
+      expect(rows).toHaveLength(1);
     });
 
     it("treats legacy bulanan as monthly when generating a linked invoice", async () => {
