@@ -103,6 +103,78 @@ describe("Fase 3 — Invoice / Tagihan", () => {
       expect([400, 422]).toContain(res.status);
     });
 
+    it("requires an explicit valid billed period for linked booking invoices", async () => {
+      const tenant = await createTestTenant();
+      const booking = await createTestBooking(tenant.id);
+      const base = { tenantId: tenant.id, bookingId: booking.id, rentAmount: "8000000" };
+      for (const dates of [
+        {},
+        { periodStart: "2027-02-01" },
+        { periodStart: "2027-02-30", periodEnd: "2027-03-01" },
+        { periodStart: "2027-03-01", periodEnd: "2027-02-01" },
+      ]) {
+        const response = await owner.post("/api/tenant-invoices").send({ ...base, ...dates });
+        expect(response.status).toBe(400);
+        expect(response.body.error).toContain("periode tagihan");
+      }
+    });
+
+    it("rejects contained or overlapping periods, allows adjacent periods and other bookings", async () => {
+      const tenant = await createTestTenant();
+      const booking = await createTestBooking(tenant.id);
+      const other = await createTestBooking(tenant.id);
+      await createTestInvoice(tenant.id, booking.id, {
+        periodStart: "2024-03-01", periodEnd: "2027-02-28", status: "unpaid",
+      });
+      const base = { tenantId: tenant.id, bookingId: booking.id, rentAmount: "8000000" };
+      const overlap = await owner.post("/api/tenant-invoices").send({
+        ...base, periodStart: "2027-02-01", periodEnd: "2027-02-28",
+      });
+      expect(overlap.status).toBe(409);
+      expect(overlap.body.error).toContain("tumpang tindih");
+      const adjacent = await owner.post("/api/tenant-invoices").send({
+        ...base, periodStart: "2027-03-01", periodEnd: "2027-03-31",
+      });
+      expect(adjacent.status).toBe(201);
+      const separate = await owner.post("/api/tenant-invoices").send({
+        ...base, bookingId: other.id, periodStart: "2027-02-01", periodEnd: "2027-02-28",
+      });
+      expect(separate.status).toBe(201);
+      const edit = await owner.patch(`/api/tenant-invoices/${adjacent.body.id}`).send({
+        periodStart: "2027-02-15", periodEnd: "2027-03-31",
+      });
+      expect(edit.status).toBe(409);
+      expect(edit.body.error).toContain("tumpang tindih");
+      const noteOnly = await owner.patch(`/api/tenant-invoices/${adjacent.body.id}`).send({ notes: "QA note" });
+      expect(noteOnly.status).toBe(200);
+    });
+
+    it("treats legacy bulanan as monthly when generating a linked invoice", async () => {
+      const tenant = await createTestTenant();
+      const booking = await createTestBooking(tenant.id, {
+        billingCycle: "bulanan", startDate: "2020-01-01", endDate: "2099-12-31",
+        rentAmount: "8000000",
+      });
+      const now = new Date();
+      const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString().slice(0, 10);
+      const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0).toISOString().slice(0, 10);
+      const response = await owner.post(`/api/tenant-invoices/generate-from-booking/${booking.id}`);
+      expect(response.status).toBe(201);
+      expect(response.body).toMatchObject({ periodStart: monthStart, periodEnd: monthEnd });
+      expect(Number(response.body.rentAmount)).toBe(8000000);
+    });
+
+    it("rejects generated invoices that would overlap a previous broad invoice", async () => {
+      const tenant = await createTestTenant();
+      const booking = await createTestBooking(tenant.id, { billingCycle: "monthly" });
+      await createTestInvoice(tenant.id, booking.id, {
+        periodStart: "2020-01-01", periodEnd: "2099-12-31", status: "paid",
+      });
+      const response = await owner.post(`/api/tenant-invoices/generate-from-booking/${booking.id}`);
+      expect(response.status).toBe(409);
+      expect(response.body.error).toContain("tumpang tindih");
+    });
+
     it("menolak duplikat booking + periode dengan 409 yang jelas", async () => {
       const periodStart = "2098-09-01";
       const periodEnd = "2098-09-30";

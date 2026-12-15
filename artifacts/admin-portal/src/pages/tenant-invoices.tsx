@@ -3,6 +3,7 @@ import { useState, useMemo, useRef, useEffect } from "react";
 import { useSite } from "@/contexts/site-context";
 import { PaymentHistoryModal } from "@/components/payment-history-modal";
 import { getPaymentDateLabel } from "@/lib/payment-date-label";
+import { cn } from "@/lib/utils";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
@@ -1443,6 +1444,10 @@ export default function TenantInvoices() {
       toast({ title: "Validasi Gagal", description: "Tenant wajib dipilih.", variant: "destructive" });
       return;
     }
+    if (createForm.bookingId && (!createForm.periodStart || !createForm.periodEnd || createForm.periodStart > createForm.periodEnd)) {
+      toast({ title: "Validasi Gagal", description: "Pilih periode tagihan booking yang valid, bukan otomatis seluruh kontrak.", variant: "destructive" });
+      return;
+    }
     createMutation.mutate({
       tenantId: Number(createForm.tenantId),
       bookingId: createForm.bookingId ? Number(createForm.bookingId) : null,
@@ -2584,9 +2589,11 @@ export default function TenantInvoices() {
                         ...f,
                         bookingId: v,
                         unitCode: bk?.unitCode ?? f.unitCode,
-                        periodStart: bk?.startDate ? bk.startDate.slice(0, 10) : f.periodStart,
-                        periodEnd: bk?.endDate ? bk.endDate.slice(0, 10) : f.periodEnd,
-                        dueDate: bk?.dueDate ? bk.dueDate.slice(0, 10) : f.dueDate,
+                        // A contract may span many billing cycles. The billed
+                        // period and due date must be selected for this invoice.
+                        periodStart: "",
+                        periodEnd: "",
+                        dueDate: "",
                         rentAmount: bk?.rentAmount ? String(bk.rentAmount) : f.rentAmount,
                         serviceChargeAmount: bk?.serviceChargeAmount ? String(bk.serviceChargeAmount) : f.serviceChargeAmount,
                         electricityChargeAmount: bk?.electricityChargeAmount ? String(bk.electricityChargeAmount) : f.electricityChargeAmount,
@@ -2626,13 +2633,17 @@ export default function TenantInvoices() {
                 <Field label="Unit / Kode">
                   <Input value={createForm.unitCode} onChange={e => setCreateForm(f => ({ ...f, unitCode: e.target.value }))} placeholder="A-01" />
                 </Field>
-                <Field label="Periode Mulai">
-                  <Input type="date" value={createForm.periodStart} onChange={e => setCreateForm(f => ({ ...f, periodStart: e.target.value }))} />
+                <Field label="Periode Mulai" required={!!createForm.bookingId}>
+                  <Input type="date" required={!!createForm.bookingId} value={createForm.periodStart} onChange={e => setCreateForm(f => ({ ...f, periodStart: e.target.value }))} />
                 </Field>
-                <Field label="Periode Selesai">
-                  <Input type="date" value={createForm.periodEnd} onChange={e => setCreateForm(f => ({ ...f, periodEnd: e.target.value }))} />
+                <Field label="Periode Selesai" required={!!createForm.bookingId}>
+                  <Input type="date" required={!!createForm.bookingId} value={createForm.periodEnd} onChange={e => setCreateForm(f => ({ ...f, periodEnd: e.target.value }))} />
                 </Field>
               </div>
+
+              {createForm.bookingId && (
+                <p className="text-xs text-muted-foreground">Pilih periode tagihan yang akan diterbitkan, bukan otomatis seluruh masa kontrak.</p>
+              )}
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <Field label="Jatuh Tempo">
@@ -2655,6 +2666,16 @@ export default function TenantInvoices() {
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <Field label="Harga Sewa">
                   <Input type="number" min="0" value={createForm.rentAmount} onChange={e => setCreateForm(f => ({ ...f, rentAmount: e.target.value }))} placeholder="0" />
+                  {createForm.bookingId && (() => {
+                    const booking = (bookings ?? []).find(b => String(b.id) === createForm.bookingId);
+                    if (!booking?.rentAmount) return null;
+                    const reference = Number(booking.rentAmount);
+                    const entered = Number(createForm.rentAmount || 0);
+                    return <p className={cn("text-xs mt-1", entered !== reference ? "text-amber-700 font-medium" : "text-muted-foreground")}>
+                      Acuan sewa booking: {new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", maximumFractionDigits: 0 }).format(reference)}.
+                      {entered !== reference && " Nominal berbeda dari acuan; periksa periode dan dasar tagihan sebelum menyimpan."}
+                    </p>;
+                  })()}
                 </Field>
                 <Field label="Service Charge">
                   <Input type="number" min="0" value={createForm.serviceChargeAmount} onChange={e => setCreateForm(f => ({ ...f, serviceChargeAmount: e.target.value }))} placeholder="0" />
