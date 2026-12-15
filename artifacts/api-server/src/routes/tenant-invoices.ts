@@ -869,6 +869,11 @@ router.patch("/tenant-invoices/:id", async (req, res) => {
     return;
   }
 
+  if (parsed.data.status === "cancelled") {
+    res.status(409).json({ error: "Gunakan tindakan Batalkan Invoice agar pembayaran diperiksa dan histori dipertahankan." });
+    return;
+  }
+
   try {
     const updated = await db.transaction(async (tx) => {
       // Invoice first, then booking: matches payment-ledger update ordering.
@@ -957,40 +962,39 @@ router.post("/tenant-invoices/:id/recalculate", async (req, res) => {
   if (isNaN(id)) { res.status(400).json({ error: "ID tidak valid" }); return; }
 
   try {
-    const [inv] = await db
-      .select()
-      .from(tenantInvoicesTable)
-      .where(eq(tenantInvoicesTable.id, id));
+    const updated = await db.transaction(async (tx) => {
+      // Serialize recalculation with cancellation and payment.
+      const [inv] = await tx.select()
+        .from(tenantInvoicesTable)
+        .where(eq(tenantInvoicesTable.id, id))
+        .for("update");
 
-    if (!inv) { res.status(404).json({ error: "Invoice tidak ditemukan" }); return; }
-    if (inv.status === "cancelled") {
-      res.status(409).json({ error: "Invoice yang dibatalkan tidak dapat dihitung ulang" });
-      return;
-    }
+      if (!inv) throw new InvoiceWriteError(404, { error: "Invoice tidak ditemukan" });
+      if (inv.status === "cancelled") {
+        throw new InvoiceWriteError(409, { error: "Invoice yang dibatalkan tidak dapat dihitung ulang" });
+      }
 
-    // Harga sewa sudah TERMASUK PPN (tax-inclusive).
-    // PPN diekstrak dari dalam rentAmount: PPN = rent * 11/111
-    // Iuran sampah, listrik, dll TIDAK kena PPN.
-    // Total = subtotal (PPN sudah di dalam rent, tidak ditambah lagi).
-    const rentNum     = Number(inv.rentAmount ?? 0);
-    const subtotalNum = Number(inv.subtotal);
-    const paidNum     = Number(inv.paidAmount);
-    const taxAmt      = (inv.usePpn !== false) ? Math.round(rentNum * PPN_RATE / (1 + PPN_RATE)) : 0;
-    const totalNum    = subtotalNum;
-    const outstanding = Math.max(totalNum - paidNum, 0);
-    const status      = resolveStatus(totalNum, paidNum, inv.dueDate);
+      // Sewa termasuk PPN; total tetap subtotal, bukan subtotal + PPN.
+      const rentNum = Number(inv.rentAmount ?? 0);
+      const subtotalNum = Number(inv.subtotal);
+      const paidNum = Number(inv.paidAmount);
+      const taxAmt = (inv.usePpn !== false) ? Math.round(rentNum * PPN_RATE / (1 + PPN_RATE)) : 0;
+      const totalNum = subtotalNum;
+      const outstanding = Math.max(totalNum - paidNum, 0);
+      const status = resolveStatus(totalNum, paidNum, inv.dueDate);
 
-    const [updated] = await db
-      .update(tenantInvoicesTable)
-      .set({
-        taxAmount:         String(taxAmt),
-        totalAmount:       String(totalNum),
-        outstandingAmount: String(outstanding),
-        status,
-        updatedAt:         new Date(),
-      })
-      .where(eq(tenantInvoicesTable.id, id))
-      .returning();
+      const [row] = await tx.update(tenantInvoicesTable)
+        .set({
+          taxAmount: String(taxAmt),
+          totalAmount: String(totalNum),
+          outstandingAmount: String(outstanding),
+          status,
+          updatedAt: new Date(),
+        })
+        .where(eq(tenantInvoicesTable.id, id))
+        .returning();
+      return row;
+    });
 
     const [withTenant] = await db
       .select(invoiceSelect)
@@ -1008,6 +1012,7 @@ router.post("/tenant-invoices/:id/recalculate", async (req, res) => {
     sseBroker.publish("invoice_updated", { invoiceId: id });
     res.json(withTenant);
   } catch (err) {
+    if (err instanceof InvoiceWriteError) { res.status(err.status).json(err.payload); return; }
     req.log.error(err, "Failed to recalculate invoice");
     res.status(500).json({ error: "Gagal menghitung ulang invoice" });
   }
@@ -1226,49 +1231,49 @@ router.post("/tenant-invoices/:id/cancel", async (req, res) => {
   if (isNaN(id)) { res.status(400).json({ error: "ID tidak valid" }); return; }
 
   try {
-    const [existing] = await db
-      .select()
-      .from(tenantInvoicesTable)
-      .where(eq(tenantInvoicesTable.id, id));
+    const result = await db.transaction(async (tx) => {
+      // Payment takes this same invoice row lock before inserting a payment.
+      const [existing] = await tx.select()
+        .from(tenantInvoicesTable)
+        .where(eq(tenantInvoicesTable.id, id))
+        .for("update");
 
-    if (!existing) { res.status(404).json({ error: "Invoice tidak ditemukan" }); return; }
-    if (existing.status === "cancelled") {
-      res.json(existing);
-      return;
-    }
-    if (existing.status === "paid") {
-      res.status(409).json({ error: "Invoice yang sudah lunas tidak dapat dibatalkan" });
-      return;
-    }
+      if (!existing) throw new InvoiceWriteError(404, { error: "Invoice tidak ditemukan" });
+      if (existing.status === "cancelled") return { existing, updated: existing, changed: false };
+      if (existing.status === "paid") {
+        throw new InvoiceWriteError(409, { error: "Invoice yang sudah lunas tidak dapat dibatalkan" });
+      }
+      if (existing.bookingId) await lockInvoiceBooking(tx, existing.bookingId);
 
-    const [existingPayment] = await db
-      .select({ id: tenantPaymentsTable.id })
-      .from(tenantPaymentsTable)
-      .where(eq(tenantPaymentsTable.invoiceId, id))
-      .limit(1);
+      const [existingPayment] = await tx.select({ id: tenantPaymentsTable.id })
+        .from(tenantPaymentsTable)
+        .where(eq(tenantPaymentsTable.invoiceId, id))
+        .limit(1);
+      if (Number(existing.paidAmount ?? 0) > 0 || existingPayment) {
+        throw new InvoiceWriteError(409, {
+          error: "Invoice yang sudah memiliki pembayaran tidak dapat dibatalkan. Lakukan koreksi/refund sesuai prosedur pembayaran.",
+        });
+      }
 
-    if (Number(existing.paidAmount ?? 0) > 0 || existingPayment) {
-      res.status(409).json({
-        error: "Invoice yang sudah memiliki pembayaran tidak dapat dibatalkan. Lakukan koreksi/refund sesuai prosedur pembayaran.",
-      });
-      return;
-    }
-
-    const [updated] = await db
-      .update(tenantInvoicesTable)
-      .set({ status: "cancelled", updatedAt: new Date() })
-      .where(eq(tenantInvoicesTable.id, id))
-      .returning();
-
-    logAudit(req, {
-      action: "cancel_invoice",
-      entityType: "invoice",
-      entityId: id,
-      beforeData: existing,
-      afterData: updated,
+      const [updated] = await tx.update(tenantInvoicesTable)
+        .set({ status: "cancelled", updatedAt: new Date() })
+        .where(eq(tenantInvoicesTable.id, id))
+        .returning();
+      return { existing, updated, changed: true };
     });
-    res.json(updated);
+
+    if (result.changed) {
+      logAudit(req, {
+        action: "cancel_invoice",
+        entityType: "invoice",
+        entityId: id,
+        beforeData: result.existing,
+        afterData: result.updated,
+      });
+    }
+    res.json(result.updated);
   } catch (err) {
+    if (err instanceof InvoiceWriteError) { res.status(err.status).json(err.payload); return; }
     req.log.error(err, "Failed to cancel invoice");
     res.status(500).json({ error: "Gagal membatalkan invoice" });
   }
