@@ -6,6 +6,7 @@ import { requireAuth, requireAnyRole } from "../middlewares/auth";
 import { invalidateBaseUrlCache } from "../lib/app-url";
 import { getSiteCompanyName, clearCompanyNameCache } from "../lib/whatsapp";
 import { logAudit } from "../lib/audit";
+import { isAllowedPublicStorageUrl } from "../lib/supabase-storage";
 
 const router: IRouter = Router();
 
@@ -208,9 +209,7 @@ router.put("/settings/sites/:siteId/logo", requireAuth, requireAnyRole("owner"),
     }
     const logoUrl = rawUrl.trim();
     if (logoUrl.length > 0) {
-      const isValid =
-        logoUrl.startsWith("https://") ||
-        logoUrl.startsWith("http://");
+      const isValid = isAllowedPublicStorageUrl(logoUrl, "tenant-logos");
       if (!isValid) {
         res.status(400).json({ error: "logoUrl tidak valid (harus URL Supabase Storage https://)" });
         return;

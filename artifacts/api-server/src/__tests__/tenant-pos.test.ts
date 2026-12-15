@@ -5,6 +5,8 @@ import {
   createTestBooking,
   createTestInvoice,
   createTestShift,
+  createTestUnit,
+  getSportSiteId,
   cleanupAll,
   track,
 } from "./helpers/factory";
@@ -116,6 +118,47 @@ describe("Fase 4 — POS Pembayaran", () => {
       const res = await owner.get("/api/tenant-pos/floor-plan");
       expect(res.status).toBe(200);
       expect(Array.isArray(res.body)).toBe(true);
+    });
+
+    it("never invents booth codes or treats another site's unit as a match", async () => {
+      const sportSiteId = await getSportSiteId();
+      const master = await createTestUnit({ status: "occupied" });
+      const sportUnit = await createTestUnit({ siteId: sportSiteId, status: "available" });
+      const [missing, blank, matched, unmatched, sport] = await Promise.all([
+        createTestTenant({ boothNumber: null }),
+        createTestTenant({ boothNumber: "   " }),
+        createTestTenant({ boothNumber: master.unitCode }),
+        createTestTenant({ boothNumber: sportUnit.unitCode }),
+        createTestTenant({ siteId: sportSiteId, boothNumber: sportUnit.unitCode }),
+      ]);
+      const floor = await owner.get("/api/tenant-pos/floor-plan").set("x-site-id", String(master.siteId));
+      expect(floor.status).toBe(200);
+      const get = (id: number) => floor.body.find((row: any) => row.tenantId === id);
+      for (const t of [missing, blank]) {
+        expect(get(t.id)).toMatchObject({ boothNumber: "", unitStatus: null, paymentStatus: "VACANT" });
+      }
+      expect(get(matched.id)).toMatchObject({ boothNumber: master.unitCode, unitStatus: "occupied" });
+      expect(get(unmatched.id)).toMatchObject({ boothNumber: sportUnit.unitCode, unitStatus: null });
+      const other = await owner.get("/api/tenant-pos/floor-plan").set("x-site-id", String(sportSiteId));
+      expect(other.status).toBe(200);
+      expect(other.body.find((row: any) => row.tenantId === sport.id)).toMatchObject({ boothNumber: sportUnit.unitCode, unitStatus: "available" });
+      expect(other.body.some((row: any) => row.tenantId === missing.id)).toBe(false);
+    });
+
+    it("keeps distinct booking row identities stable across refresh and unrelated tenants", async () => {
+      const tenant = await createTestTenant({ boothNumber: null, areaName: "Z-QA" });
+      const a = await createTestBooking(tenant.id);
+      const b = await createTestBooking(tenant.id);
+      const read = () => owner.get("/api/tenant-pos/floor-plan");
+      const first = await read();
+      expect(first.status).toBe(200);
+      const ids = (response: any) => response.body.filter((row: any) => row.tenantId === tenant.id).map((row: any) => row.id).sort();
+      const expected = [`tenant-${tenant.id}-booking-${a.id}`, `tenant-${tenant.id}-booking-${b.id}`].sort();
+      expect(ids(first)).toEqual(expected);
+      await createTestTenant({ areaName: "A-QA", boothNumber: "" });
+      const second = await read();
+      expect(second.status).toBe(200);
+      expect(ids(second)).toEqual(expected);
     });
 
     it("tenant dengan invoice berjalan lunas tetap LUNAS walau punya invoice future belum bayar", async () => {

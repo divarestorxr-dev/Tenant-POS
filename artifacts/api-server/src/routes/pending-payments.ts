@@ -7,7 +7,7 @@ import {
   tenantReceiptsTable,
   mallSitesTable,
 } from "@workspace/db/schema";
-import { eq, and, inArray, desc, sql } from "drizzle-orm";
+import { eq, and, inArray, desc, sql, isNull } from "drizzle-orm";
 import { z } from "zod";
 import { requireAnyRole } from "../middlewares/auth";
 import { sseBroker } from "../lib/sse-broker";
@@ -111,7 +111,10 @@ router.get("/pending-payments/:id/proof", async (req, res) => {
       proofImageUrl: tenantPaymentsTable.proofImageUrl,
     })
     .from(tenantPaymentsTable)
-    .where(eq(tenantPaymentsTable.id, paymentId))
+    .where(and(
+      eq(tenantPaymentsTable.id, paymentId),
+      req.siteId > 0 ? eq(tenantPaymentsTable.siteId, req.siteId) : undefined,
+    ))
     .limit(1);
 
   const storedUrl = payment?.proofUrl || payment?.proofImageUrl;
@@ -120,8 +123,12 @@ router.get("/pending-payments/:id/proof", async (req, res) => {
     return;
   }
 
-  const bucket = getPaymentProofBucket();
-  const filePath = getStorageObjectPath(storedUrl, bucket);
+  const proofBuckets = [...new Set([getPaymentProofBucket(), "expense-receipts"] )];
+  const matchedProof = proofBuckets
+    .map((candidate) => ({ bucket: candidate, filePath: getStorageObjectPath(storedUrl, candidate) }))
+    .find((candidate) => candidate.filePath !== null);
+  const bucket = matchedProof?.bucket ?? getPaymentProofBucket();
+  const filePath = matchedProof?.filePath ?? null;
   if (!filePath) {
     res.status(422).json({
       error: `Lokasi bukti pembayaran tidak cocok dengan bucket "${bucket}"`,
@@ -207,7 +214,10 @@ router.post("/pending-payments/:id/approve", async (req, res) => {
       const [payment] = await tx
         .select()
         .from(tenantPaymentsTable)
-        .where(eq(tenantPaymentsTable.id, id))
+        .where(and(
+          eq(tenantPaymentsTable.id, id),
+          req.siteId > 0 ? eq(tenantPaymentsTable.siteId, req.siteId) : undefined,
+        ))
         .for("update");
 
       if (!payment) throw Object.assign(new Error("Pembayaran tidak ditemukan"), { status: 404 });
@@ -225,7 +235,10 @@ router.post("/pending-payments/:id/approve", async (req, res) => {
       const [invoice] = await tx
         .select()
         .from(tenantInvoicesTable)
-        .where(eq(tenantInvoicesTable.id, payment.invoiceId))
+        .where(and(
+          eq(tenantInvoicesTable.id, payment.invoiceId),
+          payment.siteId == null ? isNull(tenantInvoicesTable.siteId) : eq(tenantInvoicesTable.siteId, payment.siteId),
+        ))
         .for("update");
 
       if (!invoice) throw Object.assign(new Error("Invoice tidak ditemukan"), { status: 404 });
@@ -284,12 +297,18 @@ router.post("/pending-payments/:id/approve", async (req, res) => {
       const [updatedPayment] = await tx
         .select()
         .from(tenantPaymentsTable)
-        .where(eq(tenantPaymentsTable.id, id));
+        .where(and(
+          eq(tenantPaymentsTable.id, id),
+          req.siteId > 0 ? eq(tenantPaymentsTable.siteId, req.siteId) : undefined,
+        ));
 
       const [updatedInvoice] = await tx
         .select()
         .from(tenantInvoicesTable)
-        .where(eq(tenantInvoicesTable.id, invoice.id));
+        .where(and(
+          eq(tenantInvoicesTable.id, invoice.id),
+          invoice.siteId == null ? isNull(tenantInvoicesTable.siteId) : eq(tenantInvoicesTable.siteId, invoice.siteId),
+        ));
 
       return { payment: updatedPayment!, invoice: updatedInvoice!, ledger };
     });
@@ -440,26 +459,47 @@ router.post("/pending-payments/:id/reject", async (req, res) => {
   }
 
   try {
-    const [payment] = await db
-      .select()
-      .from(tenantPaymentsTable)
-      .where(eq(tenantPaymentsTable.id, id));
+    const rejection = await db.transaction(async (tx) => {
+      const [payment] = await tx
+        .select()
+        .from(tenantPaymentsTable)
+        .where(and(
+          eq(tenantPaymentsTable.id, id),
+          req.siteId > 0 ? eq(tenantPaymentsTable.siteId, req.siteId) : undefined,
+        ))
+        .for("update");
 
-    if (!payment) { res.status(404).json({ error: "Pembayaran tidak ditemukan" }); return; }
-    if (payment.approvalStatus !== "pending_review") {
-      res.status(409).json({ error: "Pembayaran ini sudah diproses sebelumnya" });
+      if (!payment) return { status: "not_found" as const };
+      if (payment.approvalStatus !== "pending_review") return { status: "already_processed" as const };
+
+      const [updated] = await tx
+        .update(tenantPaymentsTable)
+        .set({
+          approvalStatus: "rejected",
+          rejectionReason: parsed.data.reason,
+          updatedAt: new Date(),
+        })
+        .where(and(
+          eq(tenantPaymentsTable.id, id),
+          payment.siteId == null ? isNull(tenantPaymentsTable.siteId) : eq(tenantPaymentsTable.siteId, payment.siteId),
+          eq(tenantPaymentsTable.approvalStatus, "pending_review"),
+          req.siteId > 0 ? eq(tenantPaymentsTable.siteId, req.siteId) : undefined,
+        ))
+        .returning();
+
+      if (!updated) return { status: "already_processed" as const };
+      return { status: "ok" as const, payment, updated };
+    });
+
+    if (rejection.status === "not_found") {
+      res.status(404).json({ error: "Pembayaran tidak ditemukan" });
       return;
     }
-
-    const [updated] = await db
-      .update(tenantPaymentsTable)
-      .set({
-        approvalStatus: "rejected",
-        rejectionReason: parsed.data.reason,
-        updatedAt: new Date(),
-      })
-      .where(eq(tenantPaymentsTable.id, id))
-      .returning();
+    if (rejection.status === "already_processed") {
+      res.status(409).json({ error: "Pembayaran sudah diproses atau tidak lagi berada pada site aktif" });
+      return;
+    }
+    const { payment, updated } = rejection;
 
     logAudit(req, {
       action: "reject_payment",
@@ -475,7 +515,10 @@ router.post("/pending-payments/:id/reject", async (req, res) => {
         ? await db
             .select({ invoiceNumber: tenantInvoicesTable.invoiceNumber })
             .from(tenantInvoicesTable)
-            .where(eq(tenantInvoicesTable.id, payment.invoiceId))
+            .where(and(
+              eq(tenantInvoicesTable.id, payment.invoiceId),
+              payment.siteId == null ? isNull(tenantInvoicesTable.siteId) : eq(tenantInvoicesTable.siteId, payment.siteId),
+            ))
         : [null];
 
       const [tenant] = await db
