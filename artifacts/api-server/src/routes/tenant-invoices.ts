@@ -135,6 +135,38 @@ async function insertInvoiceSafe(
   throw new Error(`Gagal generate invoice number setelah ${maxRetries + 1} percobaan`);
 }
 
+// Linked invoice periods are explicit calendar dates. Standalone legacy invoices
+// may still omit a period; never infer the whole contract as one billed period.
+function isInvoiceDate(value: string | null | undefined): value is string {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value + "T00:00:00Z");
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function validBookingPeriod(start: string | null | undefined, end: string | null | undefined): boolean {
+  return isInvoiceDate(start) && isInvoiceDate(end) && start <= end;
+}
+
+async function hasActiveBookingInvoiceOverlap(
+  bookingId: number, tenantId: number, siteId: number, start: string, end: string, excludeId?: number,
+): Promise<boolean> {
+  const [conflict] = await db.select({ id: tenantInvoicesTable.id })
+    .from(tenantInvoicesTable)
+    .where(and(
+      eq(tenantInvoicesTable.bookingId, bookingId),
+      eq(tenantInvoicesTable.tenantId, tenantId),
+      siteId > 0 ? eq(tenantInvoicesTable.siteId, siteId) : undefined,
+      notInArray(tenantInvoicesTable.status, ["cancelled"]),
+      lte(tenantInvoicesTable.periodStart, end),
+      gte(tenantInvoicesTable.periodEnd, start),
+      excludeId !== undefined ? sql`${tenantInvoicesTable.id} <> ${excludeId}` : undefined,
+    )).limit(1);
+  return !!conflict;
+}
+
+const BOOKING_PERIOD_REQUIRED = "Pilih tanggal mulai dan selesai periode tagihan yang valid untuk booking.";
+const BOOKING_PERIOD_OVERLAP = "Periode tagihan tumpang tindih dengan invoice booking yang sudah ada. Periksa invoice sebelumnya atau pilih periode lain.";
+
 const PPN_RATE = 0.11; // 11%
 
 function calcAmounts(data: {
@@ -639,6 +671,10 @@ router.post("/tenant-invoices", async (req, res) => {
   }
 
   const data = parsed.data;
+  if (data.bookingId && !validBookingPeriod(data.periodStart, data.periodEnd)) {
+    res.status(400).json({ error: BOOKING_PERIOD_REQUIRED });
+    return;
+  }
   const usePpn = data.usePpn !== false;
   const { subtotal, taxAmount: calcedTax, totalAmount, outstandingAmount } = calcAmounts({ ...data, usePpn });
 
@@ -677,6 +713,12 @@ router.post("/tenant-invoices", async (req, res) => {
         });
         return;
       }
+    }
+
+    if (data.bookingId && data.periodStart && data.periodEnd &&
+        await hasActiveBookingInvoiceOverlap(data.bookingId, data.tenantId, req.siteId, data.periodStart, data.periodEnd)) {
+      res.status(409).json({ error: BOOKING_PERIOD_OVERLAP });
+      return;
     }
 
     const invoice = await insertInvoiceSafe(
@@ -778,6 +820,20 @@ router.patch("/tenant-invoices/:id", async (req, res) => {
     }
 
     const merged = { ...existing, ...parsed.data };
+    // Preserve unrelated edits on historical invoices; a changed billed period
+    // must not create a new overlap or a missing/invalid date range.
+    const periodChanged = merged.periodStart !== existing.periodStart || merged.periodEnd !== existing.periodEnd;
+    if (existing.bookingId && periodChanged) {
+      if (!validBookingPeriod(merged.periodStart, merged.periodEnd)) {
+        res.status(400).json({ error: BOOKING_PERIOD_REQUIRED });
+        return;
+      }
+      if (await hasActiveBookingInvoiceOverlap(existing.bookingId, existing.tenantId, existing.siteId ?? 0,
+          merged.periodStart!, merged.periodEnd!, id)) {
+        res.status(409).json({ error: BOOKING_PERIOD_OVERLAP });
+        return;
+      }
+    }
     const mergedUsePpn = parsed.data.usePpn !== undefined ? parsed.data.usePpn : (existing.usePpn ?? true);
     const { subtotal, taxAmount: calcedTax, totalAmount, outstandingAmount } = calcAmounts({
       ...merged,
@@ -922,7 +978,7 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
       return;
     }
 
-    const billingCycle = booking.billingCycle ?? "monthly";
+    const billingCycle = (booking.billingCycle ?? "monthly").trim().toLowerCase();
     const startDate = booking.startDate ? new Date(booking.startDate) : new Date();
     const now = new Date();
 
@@ -930,7 +986,7 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
     let periodEnd: Date;
     let dueDate: Date;
 
-    if (billingCycle === "monthly") {
+    if (billingCycle === "monthly" || billingCycle === "bulanan") {
       periodStart = new Date(now.getFullYear(), now.getMonth(), 1);
       periodEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
       dueDate = new Date(now.getFullYear(), now.getMonth() + 1, 5);
@@ -985,6 +1041,11 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
       return;
     }
 
+    if (await hasActiveBookingInvoiceOverlap(bookingId, tenant.id, booking.siteId ?? req.siteId, periodStartStr, periodEndStr)) {
+      res.status(409).json({ error: BOOKING_PERIOD_OVERLAP });
+      return;
+    }
+
     const rent = Number(booking.rentAmount ?? 0);
     const service = Number(booking.serviceChargeAmount ?? 0);
     const elec = Number(booking.electricityChargeAmount ?? 0);
@@ -1020,7 +1081,7 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
         paidAmount: "0",
         outstandingAmount: outstandingStr,
         status: new Date(dueDateStr) < now ? "overdue" : "unpaid",
-        notes: (req.body as Record<string, unknown>).notes as string ?? null,
+        notes: typeof req.body?.notes === "string" ? req.body.notes : null,
       },
       req.siteId > 0 ? req.siteId : undefined,
     );
