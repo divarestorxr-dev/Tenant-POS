@@ -3,6 +3,7 @@ import { useState, useMemo, useRef, useEffect } from "react";
 import { useSite } from "@/contexts/site-context";
 import { PaymentHistoryModal } from "@/components/payment-history-modal";
 import { getPaymentDateLabel } from "@/lib/payment-date-label";
+import { cn } from "@/lib/utils";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
@@ -915,6 +916,23 @@ export default function TenantInvoices() {
   } | null>(null);
   const [linkCopied, setLinkCopied] = useState(false);
 
+  // Only announce success after the browser actually confirms clipboard access.
+  async function copyPaymentLink() {
+    if (!paymentLinkDialog?.link) return;
+    setLinkCopied(false);
+    try {
+      await navigator.clipboard.writeText(paymentLinkDialog.link);
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 3000);
+    } catch {
+      toast({
+        title: "Link belum tersalin",
+        description: "Gunakan tombol Buka Halaman Pembayaran, atau pilih teks link dan salin manual.",
+        variant: "destructive",
+      });
+    }
+  }
+
   // Pilihan dan dialog milik site lama tidak boleh ikut tampil setelah lokasi berganti.
   useEffect(() => {
     setSelectedIds(new Set());
@@ -1267,8 +1285,16 @@ export default function TenantInvoices() {
 
   const copyLinkMutation = useMutation({
     mutationFn: async (id: number) => {
-      const res = await apiFetch<{ link: string; invoiceNumber: string; error?: string }>(`${BASE}/api/tenant-invoices/${id}/payment-link`);
-      return res;
+      const res = await apiFetchBase(`${BASE}/api/tenant-invoices/${id}/payment-link`);
+      const data = await res.json().catch(() => ({})) as { link?: string; invoiceNumber?: string; error?: string };
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+      if (!data.link) throw new Error("Link pembayaran tidak tersedia");
+      const parsed = new URL(data.link);
+      if (!["https:", "http:"].includes(parsed.protocol) || parsed.username || parsed.password ||
+          !/^\/bayar\/[^/]+$/.test(parsed.pathname)) {
+        throw new Error("Alamat link pembayaran tidak valid");
+      }
+      return { link: parsed.href, invoiceNumber: data.invoiceNumber };
     },
     onMutate: (id) => setCopyingLinkId(id),
     onSettled: () => setCopyingLinkId(null),
@@ -1416,6 +1442,10 @@ export default function TenantInvoices() {
     e.preventDefault();
     if (!createForm.tenantId) {
       toast({ title: "Validasi Gagal", description: "Tenant wajib dipilih.", variant: "destructive" });
+      return;
+    }
+    if (createForm.bookingId && (!createForm.periodStart || !createForm.periodEnd || createForm.periodStart > createForm.periodEnd)) {
+      toast({ title: "Validasi Gagal", description: "Pilih periode tagihan booking yang valid, bukan otomatis seluruh kontrak.", variant: "destructive" });
       return;
     }
     createMutation.mutate({
@@ -2481,7 +2511,7 @@ export default function TenantInvoices() {
                           <Button size="sm" variant="ghost" className="h-7 w-7 p-0" title="Print" onClick={() => { void viewOrPrintInvoice(inv, "print"); }}>
                             <Printer className="h-3.5 w-3.5" />
                           </Button>
-                          {!isFuturePeriod && inv.status !== "paid" && inv.status !== "cancelled" && (
+                          {inv.status !== "paid" && inv.status !== "cancelled" && Number(inv.paidAmount) === 0 && (
                             <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-destructive hover:text-destructive" title="Batalkan" onClick={() => setCancelTarget(inv)}>
                               <X className="h-3.5 w-3.5" />
                             </Button>
@@ -2559,9 +2589,11 @@ export default function TenantInvoices() {
                         ...f,
                         bookingId: v,
                         unitCode: bk?.unitCode ?? f.unitCode,
-                        periodStart: bk?.startDate ? bk.startDate.slice(0, 10) : f.periodStart,
-                        periodEnd: bk?.endDate ? bk.endDate.slice(0, 10) : f.periodEnd,
-                        dueDate: bk?.dueDate ? bk.dueDate.slice(0, 10) : f.dueDate,
+                        // A contract may span many billing cycles. The billed
+                        // period and due date must be selected for this invoice.
+                        periodStart: "",
+                        periodEnd: "",
+                        dueDate: "",
                         rentAmount: bk?.rentAmount ? String(bk.rentAmount) : f.rentAmount,
                         serviceChargeAmount: bk?.serviceChargeAmount ? String(bk.serviceChargeAmount) : f.serviceChargeAmount,
                         electricityChargeAmount: bk?.electricityChargeAmount ? String(bk.electricityChargeAmount) : f.electricityChargeAmount,
@@ -2601,13 +2633,17 @@ export default function TenantInvoices() {
                 <Field label="Unit / Kode">
                   <Input value={createForm.unitCode} onChange={e => setCreateForm(f => ({ ...f, unitCode: e.target.value }))} placeholder="A-01" />
                 </Field>
-                <Field label="Periode Mulai">
-                  <Input type="date" value={createForm.periodStart} onChange={e => setCreateForm(f => ({ ...f, periodStart: e.target.value }))} />
+                <Field label="Periode Mulai" required={!!createForm.bookingId}>
+                  <Input type="date" required={!!createForm.bookingId} value={createForm.periodStart} onChange={e => setCreateForm(f => ({ ...f, periodStart: e.target.value }))} />
                 </Field>
-                <Field label="Periode Selesai">
-                  <Input type="date" value={createForm.periodEnd} onChange={e => setCreateForm(f => ({ ...f, periodEnd: e.target.value }))} />
+                <Field label="Periode Selesai" required={!!createForm.bookingId}>
+                  <Input type="date" required={!!createForm.bookingId} value={createForm.periodEnd} onChange={e => setCreateForm(f => ({ ...f, periodEnd: e.target.value }))} />
                 </Field>
               </div>
+
+              {createForm.bookingId && (
+                <p className="text-xs text-muted-foreground">Pilih periode tagihan yang akan diterbitkan, bukan otomatis seluruh masa kontrak.</p>
+              )}
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <Field label="Jatuh Tempo">
@@ -2630,6 +2666,16 @@ export default function TenantInvoices() {
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <Field label="Harga Sewa">
                   <Input type="number" min="0" value={createForm.rentAmount} onChange={e => setCreateForm(f => ({ ...f, rentAmount: e.target.value }))} placeholder="0" />
+                  {createForm.bookingId && (() => {
+                    const booking = (bookings ?? []).find(b => String(b.id) === createForm.bookingId);
+                    if (!booking?.rentAmount) return null;
+                    const reference = Number(booking.rentAmount);
+                    const entered = Number(createForm.rentAmount || 0);
+                    return <p className={cn("text-xs mt-1", entered !== reference ? "text-amber-700 font-medium" : "text-muted-foreground")}>
+                      Acuan sewa booking: {new Intl.NumberFormat("id-ID", { style: "currency", currency: "IDR", maximumFractionDigits: 0 }).format(reference)}.
+                      {entered !== reference && " Nominal berbeda dari acuan; periksa periode dan dasar tagihan sebelum menyimpan."}
+                    </p>;
+                  })()}
                 </Field>
                 <Field label="Service Charge">
                   <Input type="number" min="0" value={createForm.serviceChargeAmount} onChange={e => setCreateForm(f => ({ ...f, serviceChargeAmount: e.target.value }))} placeholder="0" />
@@ -3236,30 +3282,32 @@ export default function TenantInvoices() {
               <p className="text-sm text-muted-foreground mb-2">
                 {paymentLinkDialog?.mode !== "manual"
                   ? "Kirim link ini secara manual ke tenant (copy lalu kirim via WA, SMS, atau email):"
-                  : "Salin link berikut dan kirimkan ke tenant melalui WA, SMS, atau media lain:"
+                  : "Buka halaman pembayaran langsung, atau salin link untuk dikirim kepada tenant:"
                 }
               </p>
               <div
-                className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2 cursor-pointer hover:bg-muted/60 transition-colors group"
-                title="Klik untuk menyalin"
-                onClick={() => {
-                  if (paymentLinkDialog?.link) {
-                    void navigator.clipboard.writeText(paymentLinkDialog.link);
-                    setLinkCopied(true);
-                    setTimeout(() => setLinkCopied(false), 3000);
-                  }
-                }}
+                className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2"
+                title="Link pembayaran"
               >
                 <Link2 className="h-4 w-4 text-muted-foreground shrink-0" />
                 <span className="flex-1 text-xs font-mono break-all select-all">
                   {paymentLinkDialog?.link}
                 </span>
-                <Copy className="h-3.5 w-3.5 text-muted-foreground shrink-0 opacity-0 group-hover:opacity-100 transition-opacity" />
+                <button type="button" aria-label="Salin alamat pembayaran" title="Salin alamat pembayaran" className="p-2 rounded hover:bg-muted" onClick={() => void copyPaymentLink()}>
+                  <Copy className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                </button>
               </div>
               {linkCopied && (
-                <p className="text-xs text-green-600 mt-1.5 flex items-center gap-1">
+                <p className="text-xs text-green-600 mt-1.5 flex items-center gap-1" role="status">
                   <CheckCheck className="h-3.5 w-3.5" />Link berhasil disalin ke clipboard!
                 </p>
+              )}
+              {paymentLinkDialog?.link && /^https?:\/\//i.test(paymentLinkDialog.link) && (
+                <Button asChild className="w-full mt-3">
+                  <a href={paymentLinkDialog.link} target="_blank" rel="noopener noreferrer">
+                    <Link2 className="h-4 w-4 mr-1.5" /> Buka Halaman Pembayaran
+                  </a>
+                </Button>
               )}
             </div>
           </div>
@@ -3269,13 +3317,7 @@ export default function TenantInvoices() {
             </Button>
             <Button
               className={linkCopied ? "bg-green-600 hover:bg-green-700" : ""}
-              onClick={() => {
-                if (paymentLinkDialog?.link) {
-                  void navigator.clipboard.writeText(paymentLinkDialog.link);
-                  setLinkCopied(true);
-                  setTimeout(() => setLinkCopied(false), 3000);
-                }
-              }}
+              onClick={() => void copyPaymentLink()}
             >
               {linkCopied
                 ? <><CheckCheck className="h-4 w-4 mr-1.5" />Tersalin!</>

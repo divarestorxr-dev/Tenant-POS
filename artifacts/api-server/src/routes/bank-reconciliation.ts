@@ -32,12 +32,13 @@ import {
   computeMatchCandidates,
   type MatchContext,
 } from "../services/bank-matcher";
-import { writePaymentEvent, normalizePaymentMethod } from "../lib/payment-events";
+import { writePaymentEvent, normalizePaymentMethod, ARCHIVED_TEST_STATUS } from "../lib/payment-events";
 import { postAccountingJournal } from "../lib/accounting-journal";
 import { recordPayment, LedgerError } from "../lib/payment-ledger";
 import { postTenantPaymentAccountingEntry } from "../lib/accounting-entry";
 import { appContextMiddleware, type AppContext } from "../middlewares/app-context";
 import { requireAnyRole } from "../middlewares/auth";
+import { siteContext } from "../middlewares/site-context";
 import { logger } from "../lib/logger";
 import { getBackgroundWorkMode } from "../lib/background-work-policy";
 
@@ -47,6 +48,19 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 
 // Scope context + write-guard to bank-reconciliation prefix only so that
 // other routers (e.g. /tenant-pos/payments) mounted after this one are NOT
 // inadvertently intercepted.
+// These financial reads are reached before the ordinary site middleware
+// in routes/index.ts. Resolve an explicitly selected site for staff/Owner
+// through the existing authorization check before deriving company scope.
+// Keep company-only clients and tenant portal context unchanged.
+router.use("/bank-reconciliation", (req, res, next) => {
+  const siteRead = req.method === "GET" &&
+    (req.path === "/journal-entries" || req.path === "/kpi" || req.path === "/mutations");
+  if (siteRead && req.user?.role !== "tenant_user" &&
+      (req.headers["x-site-id"] != null || req.headers["x-site-code"] != null || req.query.siteId != null)) {
+    return siteContext(req, res, next);
+  }
+  return next();
+});
 router.use("/bank-reconciliation", appContextMiddleware);
 
 // GET routes tetap terbuka untuk tenant_user (data di-scope via appContextMiddleware).
@@ -615,7 +629,7 @@ router.get("/bank-reconciliation/kpi", async (req, res) => {
   }
   mutConds.push(...mutationTenantConds(ctx));
 
-  const fpeConds = [];
+  const fpeConds = [ne(financePaymentEventsTable.paymentStatus, ARCHIVED_TEST_STATUS)];
   if (siteId) fpeConds.push(eq(financePaymentEventsTable.siteId, siteId));
   if (!companyScope.allCompanies) {
     fpeConds.push(eq(financePaymentEventsTable.ownerCompanyId, companyScope.companyId!) as any);
@@ -1001,6 +1015,7 @@ router.get("/bank-reconciliation/matches/:mutationId", async (req, res) => {
           .leftJoin(tenantsTable, eq(financePaymentEventsTable.tenantId, tenantsTable.id))
           .where(and(
             eq(financePaymentEventsTable.id, m.candidateId),
+            ne(financePaymentEventsTable.paymentStatus, ARCHIVED_TEST_STATUS),
             ...(!companyScope.allCompanies
               ? [eq(financePaymentEventsTable.ownerCompanyId, companyScope.companyId!)]
               : []),
@@ -1100,7 +1115,8 @@ router.post("/bank-reconciliation/:mutationId/approve", async (req, res) => {
       .from(financePaymentEventsTable)
       .leftJoin(tenantsTable, eq(tenantsTable.id, financePaymentEventsTable.tenantId))
       .leftJoin(mallSitesTable, eq(mallSitesTable.id, financePaymentEventsTable.siteId))
-      .where(eq(financePaymentEventsTable.id, match.candidateId))
+      .where(and(eq(financePaymentEventsTable.id, match.candidateId),
+        ne(financePaymentEventsTable.paymentStatus, ARCHIVED_TEST_STATUS)))
       .limit(1);
     candidateCompanyId = candidate?.companyId ?? null;
     candidateTenantId = candidate?.tenantId ?? null;
@@ -1170,6 +1186,13 @@ router.post("/bank-reconciliation/:mutationId/approve", async (req, res) => {
   let newPaymentId: number | null = null;
 
   await db.transaction(async (tx) => {
+    if (match.candidateType === "payment_event") {
+      const [event] = await tx.select({ id: financePaymentEventsTable.id })
+        .from(financePaymentEventsTable)
+        .where(and(eq(financePaymentEventsTable.id, match.candidateId),
+          ne(financePaymentEventsTable.paymentStatus, ARCHIVED_TEST_STATUS))).for("update");
+      if (!event) throw Object.assign(new Error("Event pembayaran tidak aktif"), { status: 409 });
+    }
     await tx.update(bankReconciliationMatchesTable)
       .set({ status: "approved" })
       .where(eq(bankReconciliationMatchesTable.id, matchId));
@@ -1200,6 +1223,7 @@ router.post("/bank-reconciliation/:mutationId/approve", async (req, res) => {
         .where(and(
           eq(financePaymentEventsTable.sourceTable, "tenant_payments"),
           eq(financePaymentEventsTable.sourceId, match.candidateId),
+          ne(financePaymentEventsTable.paymentStatus, ARCHIVED_TEST_STATUS),
         ));
 
     } else if (match.candidateType === "invoice") {
@@ -1602,37 +1626,45 @@ router.post("/bank-reconciliation/:mutationId/manual-match", async (req, res) =>
     }
   }
 
-  const [existing] = await db
-    .select({ id: bankReconciliationMatchesTable.id })
-    .from(bankReconciliationMatchesTable)
-    .where(and(
-      eq(bankReconciliationMatchesTable.mutationId, mutationId),
-      eq(bankReconciliationMatchesTable.candidateType, candidateType),
-      eq(bankReconciliationMatchesTable.candidateId, candidateId),
-    ))
-    .limit(1);
+  // An archived event is evidence only, never a new reconciliation candidate.
+  const matched = await db.transaction(async (tx) => {
+    if (candidateType === "payment_event") {
+      const [event] = await tx.select({ id: financePaymentEventsTable.id })
+        .from(financePaymentEventsTable)
+        .where(and(eq(financePaymentEventsTable.id, candidateId),
+          ne(financePaymentEventsTable.paymentStatus, ARCHIVED_TEST_STATUS))).for("update");
+      if (!event) return false;
+    }
+    const [existing] = await tx
+      .select({ id: bankReconciliationMatchesTable.id })
+      .from(bankReconciliationMatchesTable)
+      .where(and(
+        eq(bankReconciliationMatchesTable.mutationId, mutationId),
+        eq(bankReconciliationMatchesTable.candidateType, candidateType),
+        eq(bankReconciliationMatchesTable.candidateId, candidateId),
+      ))
+      .limit(1);
 
-  let matchId: number;
-  if (existing) {
-    matchId = existing.id;
-  } else {
-    const [ins] = await db.insert(bankReconciliationMatchesTable).values({
-      mutationId,
-      candidateType,
-      candidateId,
-      matchScore: 100,
-      matchReason: "manual match oleh admin",
-      amountMatch: false,
-      dateMatch: false,
-      nameMatch: false,
-      orderIdMatch: false,
-      proofMatch: false,
-      status: "candidate",
-    }).returning({ id: bankReconciliationMatchesTable.id });
-    matchId = ins.id;
-  }
+    let matchId: number;
+    if (existing) {
+      matchId = existing.id;
+    } else {
+      const [ins] = await tx.insert(bankReconciliationMatchesTable).values({
+        mutationId,
+        candidateType,
+        candidateId,
+        matchScore: 100,
+        matchReason: "manual match oleh admin",
+        amountMatch: false,
+        dateMatch: false,
+        nameMatch: false,
+        orderIdMatch: false,
+        proofMatch: false,
+        status: "candidate",
+      }).returning({ id: bankReconciliationMatchesTable.id });
+      matchId = ins.id;
+    }
 
-  await db.transaction(async (tx) => {
     await tx.update(bankReconciliationMatchesTable)
       .set({ status: "approved" })
       .where(eq(bankReconciliationMatchesTable.id, matchId));
@@ -1647,7 +1679,12 @@ router.post("/bank-reconciliation/:mutationId/manual-match", async (req, res) =>
     await tx.update(bankMutationsTable)
       .set(updateData)
       .where(eq(bankMutationsTable.id, mutationId));
+    return true;
   });
+  if (!matched) {
+    res.status(409).json({ error: "Event pembayaran tidak aktif" });
+    return;
+  }
 
   logAudit(req, {
     action: "bank_mutation_manual_match",
@@ -2404,12 +2441,20 @@ router.get("/bank-reconciliation/journal-entries", async (req, res) => {
       limit: limitStr = "50",
       search = "",
       source_type = "",
+      history_scope = "active",
     } = req.query as Record<string, string>;
 
     const page = Math.max(1, parseInt(pageStr, 10) || 1);
     const limit = Math.min(200, Math.max(1, parseInt(limitStr, 10) || 50));
     const offset = (page - 1) * limit;
 
+    if (history_scope !== "active" && history_scope !== "archived_test") {
+      res.status(400).json({ error: "Filter arsip tidak valid" });
+      return;
+    }
+    const historyFilter = history_scope === "archived_test"
+      ? sql`AND ae.status = ${ARCHIVED_TEST_STATUS}`
+      : sql`AND ae.status IS DISTINCT FROM ${ARCHIVED_TEST_STATUS}`;
     const companyFilter = accountingCompanySql(companyScope);
     const dfFilter = date_from ? sql`AND ae.date >= ${date_from}::date` : sql``;
     const dtFilter = date_to   ? sql`AND ae.date <= ${date_to}::date`   : sql``;
@@ -2474,6 +2519,7 @@ router.get("/bank-reconciliation/journal-entries", async (req, res) => {
         FROM accounting_entries ae
         WHERE 1=1
           ${companyFilter}
+          ${historyFilter}
           ${dfFilter}
           ${dtFilter}
           ${searchFilter}
@@ -2486,6 +2532,7 @@ router.get("/bank-reconciliation/journal-entries", async (req, res) => {
         FROM accounting_entries ae
         WHERE 1=1
           ${companyFilter}
+          ${historyFilter}
           ${dfFilter}
           ${dtFilter}
           ${searchFilter}
@@ -2498,6 +2545,7 @@ router.get("/bank-reconciliation/journal-entries", async (req, res) => {
         FROM accounting_entries ae
         WHERE 1=1
           ${companyFilter}
+          ${historyFilter}
           ${dfFilter}
           ${dtFilter}
           ${searchFilter}
