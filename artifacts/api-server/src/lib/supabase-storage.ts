@@ -402,6 +402,31 @@ async function ensureBucket(
   ensuredBuckets.add(bucket);
 }
 
+/**
+ * The delivery bucket must be provisioned privately through the approved
+ * deployment process. Never create, change visibility, or fall back to a
+ * public bucket here. Only the Gateway gets the expiring signed object URL.
+ */
+export async function stagePrivateReceiptPdf(objectPath: string, pdf: Buffer): Promise<string> {
+  if (!/^receipts\/[0-9]+\/[A-Z0-9-]+\.pdf$/.test(objectPath) ||
+      pdf.length === 0 || pdf.length > 1024 * 1024 ||
+      pdf.subarray(0, 5).toString() !== "%PDF-") throw new Error("PRIVATE_RECEIPT_INVALID_FILE");
+  if (useLocalStorage) throw new Error("PRIVATE_RECEIPT_SIGNING_UNAVAILABLE");
+  const bucket = process.env.TENANT_PRIVATE_RECEIPT_BUCKET?.trim();
+  if (!bucket || bucket !== "tenant-receipt-pdfs-private") throw new Error("PRIVATE_RECEIPT_BUCKET_REQUIRED");
+  const client = await getClient();
+  const { data: existing, error: bucketError } = await client.getBucket(bucket);
+  if (bucketError || !existing || existing.public) throw new Error("PRIVATE_RECEIPT_BUCKET_NOT_PRIVATE");
+  const { error: uploadError } = await client.from(bucket).upload(objectPath, pdf, {
+    contentType: "application/pdf", upsert: false,
+  });
+  if (uploadError) throw new Error("PRIVATE_RECEIPT_UPLOAD_FAILED");
+  const { data, error } = await client.from(bucket).createSignedUrl(objectPath, 900);
+  if (error || !data?.signedUrl || new URL(data.signedUrl).protocol !== "https:")
+    throw new Error("PRIVATE_RECEIPT_SIGNING_FAILED");
+  return data.signedUrl;
+}
+
 // ─── Public API ───────────────────────────────────────────────────────────────
 export async function uploadToStorage(
   bucket: string,

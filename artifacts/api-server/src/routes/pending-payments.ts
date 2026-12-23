@@ -17,6 +17,9 @@ import { writePaymentEvent, normalizePaymentMethod } from "../lib/payment-events
 import { approveExistingPayment, LedgerError } from "../lib/payment-ledger";
 import { postTenantPaymentAccountingEntry } from "../lib/accounting-entry";
 import { logger } from "../lib/logger";
+import { privateReceiptEligible, renderPrivateReceiptPdf } from "../lib/private-receipt-delivery";
+import { getTenantPosMessageStatus, isTenantPosWaOnline, normalizeWhatsappDestination, sendGatewayPrivateReceiptPdf } from "../lib/whatsapp-gateway-client";
+import { stagePrivateReceiptPdf } from "../lib/supabase-storage";
 import { isLikelyYearAmount } from "../lib/ocr-service";
 import {
   downloadFromStorage,
@@ -440,6 +443,117 @@ router.post("/pending-payments/:id/approve", async (req, res) => {
     } else {
       res.status(500).json({ error: "Gagal menyetujui pembayaran" });
     }
+  }
+});
+
+// Explicit one-time recovery; this never reruns approval, writes a payment or
+// calls the reminder or group notification paths.
+const privateReceiptRequest = z.object({
+  expectedReceiptNumber: z.string().regex(/^[A-Z0-9-]{1,80}$/),
+  expectedRecipient: z.string().regex(/^62[0-9]{8,15}$/),
+});
+
+router.post("/pending-payments/:id/private-receipt", requireAnyRole("owner"), async (req, res) => {
+  const id = Number(req.params.id);
+  const input = privateReceiptRequest.safeParse(req.body);
+  const siteId = req.siteId;
+  if (!Number.isSafeInteger(id) || id <= 0 || !input.success || !Number.isSafeInteger(siteId) || siteId <= 0) {
+    res.status(400).json({ error: "PRIVATE_RECEIPT_SCOPE_REQUIRED" }); return;
+  }
+  if (process.env.TENANT_PRIVATE_RECEIPT_ENABLED !== "true") {
+    res.status(503).json({ error: "PRIVATE_RECEIPT_DISABLED" }); return;
+  }
+  try {
+    const data = await db.transaction(async (tx) => {
+      const [payment] = await tx.select().from(tenantPaymentsTable)
+        .where(and(eq(tenantPaymentsTable.id,id),eq(tenantPaymentsTable.siteId,siteId))).for("update");
+      if (!payment || !payment.tenantId || !payment.invoiceId) throw Object.assign(new Error("PRIVATE_RECEIPT_NOT_FOUND"),{status:404});
+      const [invoice] = await tx.select().from(tenantInvoicesTable)
+        .where(and(eq(tenantInvoicesTable.id,payment.invoiceId),eq(tenantInvoicesTable.siteId,siteId),eq(tenantInvoicesTable.tenantId,payment.tenantId))).for("update");
+      const [tenant] = await tx.select().from(tenantsTable)
+        .where(and(eq(tenantsTable.id,payment.tenantId),eq(tenantsTable.siteId,siteId))).for("update");
+      const [site] = await tx.select().from(mallSitesTable).where(eq(mallSitesTable.id,siteId));
+      const receipts = await tx.select().from(tenantReceiptsTable)
+        .where(and(eq(tenantReceiptsTable.paymentId,id),eq(tenantReceiptsTable.siteId,siteId))).for("update");
+      const receipt = receipts[0];
+      if (receipts.length !== 1 || !receipt || !invoice || !tenant || !site || !tenant.phone ||
+          !payment.paidAt || invoice.outstandingAmount == null || payment.refundAmount == null || receipt.invoiceId !== invoice.id || receipt.tenantId !== tenant.id ||
+          receipt.receiptNumber !== input.data.expectedReceiptNumber ||
+          receipt.invoiceNumber !== invoice.invoiceNumber ||
+          normalizeWhatsappDestination(tenant.phone) !== input.data.expectedRecipient ||
+          Number(receipt.amountPaid) !== Number(payment.amount) ||
+          payment.companyId == null || payment.companyId !== invoice.companyId ||
+          payment.companyId !== tenant.companyId || payment.companyId !== site.companyId) {
+        throw Object.assign(new Error("PRIVATE_RECEIPT_IDENTITY_MISMATCH"),{status:409});
+      }
+      if (receipt.waStatus === "sent") return {kind:"already_sent" as const,receipt};
+      if (receipt.waStatus === "pending" && receipt.waError?.startsWith("PRIVATE_RECEIPT_GATEWAY:")) {
+        return {kind:"reconcile" as const,receipt,messageId:receipt.waError.slice("PRIVATE_RECEIPT_GATEWAY:".length)};
+      }
+      if (!privateReceiptEligible({
+        approvalStatus: payment.approvalStatus, paymentStatus: payment.paymentStatus,
+        isVoided: payment.isVoided, invoiceStatus: invoice.status,
+        outstandingAmount: Number(invoice.outstandingAmount), amount: Number(payment.amount),
+        refundAmount: Number(payment.refundAmount), duplicateOfPaymentId: payment.duplicateOfPaymentId,
+        waStatus: receipt.waStatus, waError: receipt.waError, fileUrl: receipt.fileUrl,
+      })) throw Object.assign(new Error("PRIVATE_RECEIPT_NOT_ELIGIBLE_OR_RECONCILE_REQUIRED"),{status:409});
+      // No automatic retry after claim. Crash/unknown result needs explicit
+      // Gateway readback using the stable payment/receipt idempotency identity.
+      if (!await isTenantPosWaOnline()) throw Object.assign(new Error("PRIVATE_RECEIPT_GATEWAY_OFFLINE"),{status:503});
+      const [claimed] = await tx.update(tenantReceiptsTable)
+        .set({waStatus:"pending",waError:"PRIVATE_RECEIPT_CLAIMED"})
+        .where(and(eq(tenantReceiptsTable.id,receipt.id),eq(tenantReceiptsTable.waStatus,"skipped"),isNull(tenantReceiptsTable.waError)))
+        .returning({id:tenantReceiptsTable.id});
+      if (!claimed) throw Object.assign(new Error("PRIVATE_RECEIPT_CLAIM_CONFLICT"),{status:409});
+      return {kind:"claimed" as const,receipt,payment,invoice,tenant,site};
+    });
+    if (data.kind === "already_sent") { res.json({status:"already_sent",receiptNumber:data.receipt.receiptNumber}); return; }
+    if (data.kind === "reconcile") {
+      const delivery = await getTenantPosMessageStatus(data.messageId);
+      if (delivery === "delivered" || delivery === "read") {
+        await db.update(tenantReceiptsTable).set({waStatus:"sent"})
+          .where(and(eq(tenantReceiptsTable.id,data.receipt.id),eq(tenantReceiptsTable.waStatus,"pending"),
+            eq(tenantReceiptsTable.waError,"PRIVATE_RECEIPT_GATEWAY:" + data.messageId)));
+      }
+      res.json({status:delivery,messageId:data.messageId,receiptNumber:data.receipt.receiptNumber}); return;
+    }
+    const {receipt,payment,invoice,tenant,site} = data;
+    const pdf = await renderPrivateReceiptPdf({
+      receiptNumber: receipt.receiptNumber, invoiceNumber: invoice.invoiceNumber,
+      businessName: receipt.businessName ?? tenant.businessName, ownerName: receipt.ownerName ?? tenant.ownerName,
+      companyName: site.companyName, siteName: site.name, amount:Number(receipt.amountPaid),
+      paidAt:payment.paidAt!, paymentMethod:receipt.paymentMethod ?? payment.paymentMethod,
+    });
+    const url = await stagePrivateReceiptPdf(`receipts/${siteId}/${receipt.receiptNumber}.pdf`,pdf);
+    // Recheck immediately before enqueue; any change fails closed and the
+    // existing claim remains pending so another execution cannot duplicate it.
+    const [current] = await db.select({status:tenantPaymentsTable.paymentStatus,approval:tenantPaymentsTable.approvalStatus,
+      voided:tenantPaymentsTable.isVoided,refund:tenantPaymentsTable.refundAmount}).from(tenantPaymentsTable)
+      .where(and(eq(tenantPaymentsTable.id,id),eq(tenantPaymentsTable.siteId,siteId)));
+    const [currentInvoice] = await db.select({status:tenantInvoicesTable.status,outstandingAmount:tenantInvoicesTable.outstandingAmount})
+      .from(tenantInvoicesTable).where(and(eq(tenantInvoicesTable.id,invoice.id),eq(tenantInvoicesTable.siteId,siteId)));
+    const [currentTenant] = await db.select({phone:tenantsTable.phone}).from(tenantsTable)
+      .where(and(eq(tenantsTable.id,tenant.id),eq(tenantsTable.siteId,siteId)));
+    if (!current || current.voided || current.approval !== "approved" || current.status.toLowerCase() !== "paid" ||
+        current.refund == null || Number(current.refund) !== 0 || !currentInvoice || currentInvoice.status !== "paid" ||
+        currentInvoice.outstandingAmount == null || Number(currentInvoice.outstandingAmount) !== 0 || !currentTenant?.phone ||
+        normalizeWhatsappDestination(currentTenant.phone) !== input.data.expectedRecipient) {
+      res.status(409).json({error:"PRIVATE_RECEIPT_CHANGED_RECONCILE_REQUIRED"}); return;
+    }
+    const result = await sendGatewayPrivateReceiptPdf(currentTenant.phone,url,receipt.receiptNumber,payment.id);
+    if (!result.ok || result.skipped || !result.messageId) {
+      res.status(503).json({error:"PRIVATE_RECEIPT_SEND_RECONCILE_REQUIRED"}); return;
+    }
+    await db.update(tenantReceiptsTable).set({waError:"PRIVATE_RECEIPT_GATEWAY:" + result.messageId})
+      .where(and(eq(tenantReceiptsTable.id,receipt.id),eq(tenantReceiptsTable.waStatus,"pending"),
+        eq(tenantReceiptsTable.waError,"PRIVATE_RECEIPT_CLAIMED")));
+    logAudit(req,{action:"private_receipt_enqueued",entityType:"payment",entityId:id,
+      afterData:{receiptNumber:receipt.receiptNumber,messageId:result.messageId}});
+    res.status(202).json({status:"queued",messageId:result.messageId,receiptNumber:receipt.receiptNumber});
+  } catch (error) {
+    const err = error as Error & {status?:number};
+    logger.warn({paymentId:id,code:err.status ?? 500},"private receipt recovery stopped; reconcile before retry");
+    res.status(err.status ?? 500).json({error:err.status ? err.message : "PRIVATE_RECEIPT_RECONCILE_REQUIRED"});
   }
 });
 
