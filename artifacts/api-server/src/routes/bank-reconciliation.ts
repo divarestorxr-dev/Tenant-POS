@@ -2769,17 +2769,25 @@ router.post("/bank-reconciliation/sync-now", async (req, res) => {
   const autoMatched = matchResults.filter((r) => r.status === "fulfilled" && (r.value as any).autoMatched).length;
   const duplicates = matchResults.filter((r) => r.status === "fulfilled" && (r.value as any).status === "duplicate_need_review").length;
 
-  await updateSyncResult({ success: true, newRows: ids.length, totalRows, spreadsheetId });
+  // Rows have already been imported. Report partial matching failure accurately;
+  // never retry matching or insert again merely to make the sync status successful.
+  const matchingFailed = matchResults.filter((r) => r.status === "rejected").length;
+  const success = matchingFailed === 0;
+  const error = success ? undefined : `${ids.length} baris baru tersimpan; pencocokan ${matchingFailed} mutasi gagal. Periksa mutasi tersebut sebelum menjalankan pencocokan ulang.`;
+
+  await updateSyncResult({ success, newRows: ids.length, totalRows, spreadsheetId, matchingFailed, error });
 
   logBankReconAudit(req, ctx, "import_mutasi", {
-    metadata: { count: ids.length, bankAccountId, source: "sheet_sync", spreadsheetId, skipped },
+    metadata: { count: ids.length, bankAccountId, source: "sheet_sync", spreadsheetId, skipped, matchingFailed },
     sourceModule: "bank_reconciliation",
   });
 
-  res.json({ success: true, newRows: ids.length, totalRows, skipped, autoMatched, duplicates });
+  // HTTP 200 preserves the committed import result, while success=false marks
+  // incomplete matching and lets the client refresh the inserted rows.
+  res.json({ success, newRows: ids.length, totalRows, skipped, autoMatched, duplicates, matchingFailed, error });
 });
 
-async function updateSyncResult(result: { success: boolean; newRows: number; totalRows: number; spreadsheetId: string; error?: string }) {
+async function updateSyncResult(result: { success: boolean; newRows: number; totalRows: number; spreadsheetId: string; matchingFailed?: number; error?: string }) {
   try {
     const existing = await db
       .select({ value: systemSettingsTable.value })
@@ -2798,6 +2806,7 @@ async function updateSyncResult(result: { success: boolean; newRows: number; tot
         newRows: result.newRows,
         totalRows: result.totalRows,
         error: result.error ?? null,
+        matchingFailed: result.matchingFailed ?? 0,
         at: new Date().toISOString(),
       },
     };
