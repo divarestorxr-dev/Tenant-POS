@@ -32,3 +32,18 @@ The container root filesystem is read-only. Only the dedicated host bind mount i
 3. Public logo test verifies only an explicitly public bucket can be fetched.
 4. Verify backup/restore for the local bucket.
 5. Do not enable this source in the running container until independent review, exact-SHA CI and a separately approved DEV rollout.
+
+## Private receipt PDF — DEV-only signed capability
+
+This is an additive receipt-only adapter, not a replacement for existing storage. Enable only after exact-SHA CI and human review in the isolated DEV runtime. Generate a fresh 32-byte random hexadecimal key in the DEV secret store (never output it, reuse PROD credentials, commit it or pass it to a browser).
+
+Required server environment:
+- `NODE_ENV=development`, `APP_ENV=development`, `TENANT_POS_STORAGE_DRIVER=local` (existing).
+- `TENANT_PRIVATE_RECEIPT_BUCKET=tenant-receipt-pdfs-private`
+- `TENANT_PRIVATE_RECEIPT_DEV_ORIGIN=https://tenant-pos-dev.cstlogistic.co.id`
+- `TENANT_PRIVATE_RECEIPT_DEV_SIGNING_KEY`: dedicated 64 hex characters, server only.
+- `TENANT_PRIVATE_RECEIPT_ENABLED=true` only for gated synthetic DEV acceptance; default off.
+
+The dedicated private bucket is created by the existing local storage adapter in the persistent root on the first authorized synthetic upload; 0700 directories / 0600 objects and metadata, no overwrite. Only a signed, exact receipt path is readable via the dedicated HTTPS GET route for at most 900 seconds. Signature and expiry are verified before attempting to read any file. All unsigned, altered, expired, disabled and production requests fail closed. Never expose the local directory via static routing. Ensure reverse proxy/access logs exclude the query string for this route before enabling (application logs already omit query strings). Never store real tenant data in DEV. The PROD Supabase private-bucket path remains independently gated and unchanged.
+
+Acceptance: synthetic PDF round-trip / SHA equality, private/public denial, invalid/expired/tampered link denial, duplicate write refusal, disabled/PROD denial, live exact SHA plus actual gateway DEV dry-run with no real WA. Rollback: disable feature flag, remove dedicated DEV signer from runtime and redeploy last verified DEV artifact; retain synthetic objects only according to DEV retention policy.

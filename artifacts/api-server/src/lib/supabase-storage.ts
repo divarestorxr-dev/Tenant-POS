@@ -3,6 +3,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { assertPrivateReceiptObjectPath, PRIVATE_RECEIPT_BUCKET, signDevPrivateReceipt } from "./dev-private-receipt-link";
 import { pool } from "@workspace/db";
 import { logger } from "./logger";
 import { compressImageForStorage } from "./image-compression";
@@ -402,6 +403,50 @@ async function ensureBucket(
   ensuredBuckets.add(bucket);
 }
 
+/**
+ * The delivery bucket must be provisioned privately through the approved
+ * deployment process. Never create, change visibility, or fall back to a
+ * public bucket here. Only the Gateway gets the expiring signed object URL.
+ */
+export async function assertPrivateReceiptStorageReady(objectPath: string): Promise<void> {
+  assertPrivateReceiptObjectPath(objectPath);
+  if (useLocalStorage) {
+    signDevPrivateReceipt(objectPath);
+    return;
+  }
+  const bucket = process.env.TENANT_PRIVATE_RECEIPT_BUCKET?.trim();
+  if (bucket !== PRIVATE_RECEIPT_BUCKET) throw new Error("PRIVATE_RECEIPT_BUCKET_REQUIRED");
+  const client = await getClient();
+  const { data: existing, error: bucketError } = await client.getBucket(bucket);
+  if (bucketError || !existing || existing.public) throw new Error("PRIVATE_RECEIPT_BUCKET_NOT_PRIVATE");
+}
+
+export async function stagePrivateReceiptPdf(objectPath: string, pdf: Buffer): Promise<string> {
+  assertPrivateReceiptObjectPath(objectPath);
+  if (pdf.length === 0 || pdf.length > 1024 * 1024 ||
+      pdf.subarray(0, 5).toString() !== "%PDF-") throw new Error("PRIVATE_RECEIPT_INVALID_FILE");
+  if (useLocalStorage) {
+    // Validate the dedicated DEV signer before writing any bytes.
+    const url = signDevPrivateReceipt(objectPath);
+    await uploadToStorage(PRIVATE_RECEIPT_BUCKET, objectPath, pdf, "application/pdf", false,
+      { compressImage: false, upsert: false });
+    return url;
+  }
+  const bucket = process.env.TENANT_PRIVATE_RECEIPT_BUCKET?.trim();
+  if (!bucket || bucket !== "tenant-receipt-pdfs-private") throw new Error("PRIVATE_RECEIPT_BUCKET_REQUIRED");
+  const client = await getClient();
+  const { data: existing, error: bucketError } = await client.getBucket(bucket);
+  if (bucketError || !existing || existing.public) throw new Error("PRIVATE_RECEIPT_BUCKET_NOT_PRIVATE");
+  const { error: uploadError } = await client.from(bucket).upload(objectPath, pdf, {
+    contentType: "application/pdf", upsert: false,
+  });
+  if (uploadError) throw new Error("PRIVATE_RECEIPT_UPLOAD_FAILED");
+  const { data, error } = await client.from(bucket).createSignedUrl(objectPath, 900);
+  if (error || !data?.signedUrl || new URL(data.signedUrl).protocol !== "https:")
+    throw new Error("PRIVATE_RECEIPT_SIGNING_FAILED");
+  return data.signedUrl;
+}
+
 // ─── Public API ───────────────────────────────────────────────────────────────
 export async function uploadToStorage(
   bucket: string,
@@ -409,7 +454,7 @@ export async function uploadToStorage(
   buffer: Buffer,
   contentType: string,
   isPublic = true,
-  options: { compressImage?: boolean; imageMaxDimension?: number } = {},
+  options: { compressImage?: boolean; imageMaxDimension?: number; upsert?: boolean } = {},
 ): Promise<string> {
   if (useLocalStorage && buffer.byteLength > localStorageMaxBytes) {
     throw new Error("STORAGE_FILE_TOO_LARGE");
@@ -425,6 +470,14 @@ export async function uploadToStorage(
     if (prepared.buffer.byteLength > localStorageMaxBytes) throw new Error("STORAGE_FILE_TOO_LARGE");
     return withLocalObjectLock(bucket, filename, async () => {
       const safe = await getLocalObjectPath(bucket, filename, isPublic, true);
+      if (options.upsert === false) {
+        try {
+          await fs.lstat(safe.metadataPath);
+          throw new Error("STORAGE_OBJECT_ALREADY_EXISTS");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
       const dataFile = `${path.basename(safe.objectPath)}.data-${randomUUID()}`;
       const dataPath = path.join(path.dirname(safe.objectPath), dataFile);
       await writeAtomic(dataPath, prepared.buffer);
@@ -453,7 +506,7 @@ export async function uploadToStorage(
   const { data, error } = await client.from(bucket).upload(filename, prepared.buffer, {
     contentType: prepared.contentType,
     cacheControl: prepared.contentType.startsWith("image/") ? "31536000" : undefined,
-    upsert: true,
+    upsert: options.upsert !== false,
   });
   if (error) throw new Error(`Upload ke Supabase Storage gagal: ${error.message}`);
   if (!isPublic) return `${assertBucketName(bucket)}/${assertObjectPath(data.path)}`;

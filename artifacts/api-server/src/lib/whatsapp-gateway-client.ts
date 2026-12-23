@@ -94,6 +94,7 @@ function responseError(data: Record<string, unknown>, status: number): string {
 async function sendPayload(
   payload: Record<string, unknown>,
   idempotencyKey?: string,
+  path: "/v1/messages" | "/v1/messages/private-document" = "/v1/messages",
 ): Promise<GatewaySendResult> {
   if (!isCstWaGatewayConfigured()) {
     logger.warn("[wa-gateway] CST_WA_GATEWAY_TOKEN belum dikonfigurasi");
@@ -101,7 +102,7 @@ async function sendPayload(
   }
 
   try {
-    const res = await gatewayFetch("/v1/messages", {
+    const res = await gatewayFetch(path, {
       method: "POST",
       headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       body: JSON.stringify({
@@ -319,6 +320,42 @@ export async function sendGatewayMedia(
     },
     idempotencyKey,
   );
+}
+
+/**
+ * Explicit personal-only PDF transport. Never falls back to /v1/messages:
+ * older Gateways do not guarantee that a document avoids group mirroring.
+ * The caller must provide a short-lived, privately authorized HTTPS URL,
+ * and reconcile the returned message ID before any retry.
+ */
+export async function sendGatewayPrivateReceiptPdf(
+  phone: string,
+  pdfUrl: string,
+  receiptNumber: string,
+  paymentId: number,
+): Promise<GatewaySendResult> {
+  const normalized = normalizeWhatsappDestination(phone);
+  if (!/^\+?[0-9\s()-]{8,32}$/.test(phone) ||
+      !/^62[0-9]{8,15}$/.test(normalized) ||
+      !Number.isSafeInteger(paymentId) || paymentId <= 0 ||
+      !/^[A-Z0-9-]{1,80}$/.test(receiptNumber)) {
+    return { ok: false, error: "INVALID_PRIVATE_RECEIPT" };
+  }
+  try {
+    const url = new URL(pdfUrl);
+    if (url.protocol !== "https:") return { ok: false, error: "PRIVATE_RECEIPT_HTTPS_REQUIRED" };
+  } catch {
+    return { ok: false, error: "PRIVATE_RECEIPT_HTTPS_REQUIRED" };
+  }
+  const key = `tenant-receipt:${paymentId}:${receiptNumber}`;
+  return sendPayload({
+    to: normalized,
+    type: "document",
+    mediaUrl: pdfUrl,
+    fileName: `${receiptNumber}.pdf`,
+    mimetype: "application/pdf",
+    caption: `Kwitansi pembayaran ${receiptNumber}`,
+  }, key, "/v1/messages/private-document");
 }
 
 /** Status khusus device yang ditetapkan untuk Tenant POS, bukan status global gateway. */
