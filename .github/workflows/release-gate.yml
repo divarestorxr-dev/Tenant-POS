@@ -69,6 +69,8 @@ jobs:
             echo 'Runtime credential artifact detected in checkout/build output.' >&2
             exit 1
           fi
+      - name: DEV Google TLS relay isolated tests
+        run: node --test ops/tenant-pos-google-jwks-relay.test.mjs
       - name: Prepare test database
         run: |
           pnpm --filter @workspace/db push-force
