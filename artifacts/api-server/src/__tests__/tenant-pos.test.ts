@@ -57,6 +57,54 @@ afterAll(async () => {
 });
 
 describe("Fase 4 — POS Pembayaran", () => {
+  describe("GET /api/tenant-pos/payments-history", () => {
+    it("memfilter tenant sebelum pagination dan menjaga kombinasi filter", async () => {
+      const stamp = Date.now();
+      const first = await createTestTenant({ businessName: `QA Filter A ${stamp}` });
+      const second = await createTestTenant({ businessName: `QA Filter B ${stamp}` });
+      for (const [tenant, number, method] of [[first, 1, "transfer"], [first, 2, "transfer"], [first, 3, "tunai"], [second, 4, "transfer"]] as const) {
+        const [payment] = await db.insert(tenantPaymentsTable).values({
+          siteId: tenant.siteId,
+          tenantId: tenant.id,
+          amount: "1000",
+          method,
+          paymentMethod: method,
+          status: "PAID",
+          paymentStatus: "PAID",
+          approvalStatus: "approved",
+          sourceType: "manual",
+          paymentNumber: `QA-FILTER-${stamp}-${number}`,
+          receiptNumber: `QA-FILTER-${stamp}-${number}`,
+          paidAt: new Date(2026, 10, number, 12),
+          isVoided: false,
+        }).returning({ id: tenantPaymentsTable.id });
+        track("payments", payment.id);
+      }
+      const options = await finance.get("/api/tenant-pos/payments-history/tenants").set("x-site-id", String(first.siteId));
+      expect(options.status).toBe(200);
+      expect(options.body.filter((option: { id: number }) => option.id === first.id)).toHaveLength(1);
+      expect(options.body.some((option: { id: number }) => option.id === second.id)).toBe(true);
+      const url = `/api/tenant-pos/payments-history?tenantId=${first.id}&method=transfer&status=approved&source=manual&from=2026-11-01&to=2026-11-02&search=QA-FILTER-${stamp}&pageSize=1`;
+      const page1 = await finance.get(url + "&page=1").set("x-site-id", String(first.siteId));
+      const page2 = await finance.get(url + "&page=2").set("x-site-id", String(first.siteId));
+      for (const page of [page1, page2]) {
+        expect(page.status).toBe(200);
+        expect(page.body.total).toBe(2);
+        expect(page.body.data).toHaveLength(1);
+        expect(page.body.data[0].tenantName).toBe(first.businessName);
+      }
+      expect(page1.body.data[0].id).not.toBe(page2.body.data[0].id);
+      expect((await finance.get("/api/tenant-pos/payments-history?tenantId=invalid")).status).toBe(400);
+      const sportSiteId = await getSportSiteId();
+      const otherOptions = await owner.get("/api/tenant-pos/payments-history/tenants").set("x-site-id", String(sportSiteId));
+      expect(otherOptions.status).toBe(200);
+      expect(otherOptions.body.some((option: { id: number }) => option.id === first.id)).toBe(false);
+      const otherSite = await owner.get(url).set("x-site-id", String(sportSiteId));
+      expect(otherSite.status).toBe(200);
+      expect(otherSite.body.total).toBe(0);
+    });
+  });
+
   describe("GET /api/tenant-pos/overview", () => {
     it("mengembalikan statistik overview dengan field yang tepat", async () => {
       const res = await owner.get("/api/tenant-pos/overview");

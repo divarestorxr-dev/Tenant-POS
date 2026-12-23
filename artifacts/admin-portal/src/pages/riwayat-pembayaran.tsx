@@ -160,8 +160,16 @@ function getDuplicatePaymentId(payment: DetailPayment | null): number | null {
   return parseDuplicatePaymentId(payment.voidReason);
 }
 
+type TenantFilterOption = { id: number; businessName: string; boothNumber: string | null };
+
 export default function RiwayatPembayaran() {
+  const { activeSiteId } = useSite();
+  return <RiwayatPembayaranContent key={activeSiteId ?? "loading"} activeSiteId={activeSiteId} />;
+}
+
+function RiwayatPembayaranContent({ activeSiteId }: { activeSiteId: number | null }) {
   const [search, setSearch] = useState("");
+  const [tenant, setTenant] = useState("semua");
   const [metode, setMetode] = useState("semua");
   const [status, setStatus] = useState("semua");
   const [source, setSource] = useState("semua");
@@ -174,11 +182,11 @@ export default function RiwayatPembayaran() {
   const [dateEditing, setDateEditing] = useState(false);
   const [dateSaving, setDateSaving] = useState(false);
   const { toast } = useToast();
-  const { activeSiteId } = useSite();
   const pageSize = 20;
 
   const params = new URLSearchParams();
   if (search) params.set("search", search);
+  if (tenant !== "semua") params.set("tenantId", tenant);
   if (metode !== "semua") params.set("method", metode);
   if (status !== "semua") params.set("status", status);
   if (source !== "semua") params.set("source", source);
@@ -187,15 +195,24 @@ export default function RiwayatPembayaran() {
   params.set("page", String(page));
   params.set("pageSize", String(pageSize));
 
+  const { data: tenantOptions = [], isLoading: tenantOptionsLoading, isError: tenantOptionsError, refetch: refetchTenants } = useQuery<TenantFilterOption[]>({
+    queryKey: ["riwayat-pembayaran-tenants", activeSiteId],
+    queryFn: async () => {
+      const res = await apiFetch("/api/tenant-pos/payments-history/tenants");
+      if (!res.ok) throw new Error("Gagal mengambil daftar tenant");
+      return asArray<TenantFilterOption>(await res.json());
+    },
+    enabled: activeSiteId !== null,
+  });
+
   const { data, isLoading, refetch, isFetching } = useQuery<PaymentsResponse>({
-    queryKey: ["riwayat-pembayaran", activeSiteId, search, metode, status, source, dateFrom, dateTo, page],
+    queryKey: ["riwayat-pembayaran", activeSiteId, search, tenant, metode, status, source, dateFrom, dateTo, page],
     queryFn: async () => {
       const res = await apiFetch(`/api/tenant-pos/payments-history?${params}`);
       if (!res.ok) throw new Error("Gagal mengambil data");
       const payload = await res.json();
       return { ...payload, data: asArray<Payment>(payload?.data ?? payload) };
     },
-    placeholderData: (prev) => prev,
     enabled: activeSiteId !== null,
   });
 
@@ -215,6 +232,7 @@ export default function RiwayatPembayaran() {
 
   function resetFilter() {
     setSearch("");
+    setTenant("semua");
     setMetode("semua");
     setStatus("semua");
     setSource("semua");
@@ -295,8 +313,8 @@ export default function RiwayatPembayaran() {
   }
 
   return (
-    <div className="p-6 space-y-5">
-      <div className="flex items-center justify-between">
+    <div className="min-w-0 p-3 sm:p-6 space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold flex items-center gap-2">
             <Receipt className="h-6 w-6" />
@@ -307,11 +325,11 @@ export default function RiwayatPembayaran() {
           </p>
         </div>
         <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={exportCsv} disabled={!payments.length}>
+          <Button variant="outline" size="sm" onClick={exportCsv} disabled={isFetching || !payments.length}>
             <Download className="h-4 w-4 mr-1" />
             Ekspor CSV
           </Button>
-          <Button variant="outline" size="sm" onClick={() => refetch()} disabled={isFetching}>
+          <Button variant="outline" size="sm" onClick={() => { void refetch(); void refetchTenants(); }} disabled={isFetching}>
             <RefreshCw className={`h-4 w-4 mr-1 ${isFetching ? "animate-spin" : ""}`} />
             Refresh
           </Button>
@@ -327,62 +345,87 @@ export default function RiwayatPembayaran() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-            <div className="lg:col-span-2">
+          <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
+            <div className="min-w-0">
+              <label htmlFor="payment-search" className="mb-1.5 block text-xs font-medium">Pencarian</label>
               <div className="relative">
                 <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
                 <Input
+                  id="payment-search"
                   placeholder="Cari tenant / no. pembayaran..."
                   value={search}
                   onChange={(e) => { setSearch(e.target.value); setPage(1); }}
-                  className="pl-8"
+                  className="min-w-0 w-full pl-8"
                 />
               </div>
             </div>
-            <Select value={metode} onValueChange={(v) => { setMetode(v); setPage(1); }}>
-              <SelectTrigger>
-                <SelectValue placeholder="Metode" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="semua">Semua Metode</SelectItem>
-                <SelectItem value="tunai">Tunai</SelectItem>
-                <SelectItem value="transfer">Transfer</SelectItem>
-                <SelectItem value="qris">QRIS</SelectItem>
-                <SelectItem value="edc">EDC</SelectItem>
-                <SelectItem value="other">Lainnya</SelectItem>
-              </SelectContent>
-            </Select>
-            <Select value={status} onValueChange={(v) => { setStatus(v); setPage(1); }}>
-              <SelectTrigger>
-                <SelectValue placeholder="Status" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="semua">Semua Status</SelectItem>
-                <SelectItem value="approved">Disetujui</SelectItem>
-                <SelectItem value="pending_review">Menunggu</SelectItem>
-                <SelectItem value="rejected">Ditolak</SelectItem>
-                <SelectItem value="voided">Dibatalkan</SelectItem>
-              </SelectContent>
-            </Select>
-            <Select value={source} onValueChange={(v) => { setSource(v); setPage(1); }}>
-              <SelectTrigger>
-                <SelectValue placeholder="Sumber" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="semua">Semua Sumber</SelectItem>
-                <SelectItem value="pos">POS</SelectItem>
-                <SelectItem value="manual">Manual</SelectItem>
-                <SelectItem value="bank_recon">Rekonsiliasi Bank</SelectItem>
-                <SelectItem value="ocr">OCR Upload</SelectItem>
-              </SelectContent>
-            </Select>
-            <div className="flex gap-1.5 items-center">
-              <Input type="date" value={dateFrom} onChange={(e) => { setDateFrom(e.target.value); setPage(1); }} className="text-xs" />
-              <span className="text-muted-foreground text-xs shrink-0">–</span>
-              <Input type="date" value={dateTo} onChange={(e) => { setDateTo(e.target.value); setPage(1); }} className="text-xs" />
+            <div className="min-w-0">
+              <label htmlFor="payment-tenant" className="mb-1.5 block text-xs font-medium">Nama Tenant</label>
+              <Select value={tenant} onValueChange={(v) => { setTenant(v); setPage(1); }} disabled={tenantOptionsLoading || tenantOptionsError || activeSiteId === null}>
+                <SelectTrigger id="payment-tenant" className="min-w-0 w-full [&>span]:truncate">
+                  <SelectValue placeholder="Pilih tenant" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="semua">Semua Tenant</SelectItem>
+                  {tenantOptions.map((option) => (
+                    <SelectItem key={option.id} value={String(option.id)}>
+                      {option.businessName}{option.boothNumber ? ` (Booth ${option.boothNumber})` : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {tenantOptionsError && <Button variant="link" size="sm" className="h-auto p-0 text-xs" onClick={() => refetchTenants()}>Gagal memuat tenant. Coba lagi.</Button>}
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="payment-method" className="mb-1.5 block text-xs font-medium">Metode</label>
+              <Select value={metode} onValueChange={(v) => { setMetode(v); setPage(1); }}>
+                <SelectTrigger id="payment-method" className="min-w-0 w-full [&>span]:truncate"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="semua">Semua Metode</SelectItem>
+                  <SelectItem value="tunai">Tunai</SelectItem>
+                  <SelectItem value="transfer">Transfer</SelectItem>
+                  <SelectItem value="qris">QRIS</SelectItem>
+                  <SelectItem value="edc">EDC</SelectItem>
+                  <SelectItem value="other">Lainnya</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="payment-status" className="mb-1.5 block text-xs font-medium">Status</label>
+              <Select value={status} onValueChange={(v) => { setStatus(v); setPage(1); }}>
+                <SelectTrigger id="payment-status" className="min-w-0 w-full [&>span]:truncate"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="semua">Semua Status</SelectItem>
+                  <SelectItem value="approved">Disetujui</SelectItem>
+                  <SelectItem value="pending_review">Menunggu</SelectItem>
+                  <SelectItem value="rejected">Ditolak</SelectItem>
+                  <SelectItem value="voided">Dibatalkan</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="payment-source" className="mb-1.5 block text-xs font-medium">Sumber</label>
+              <Select value={source} onValueChange={(v) => { setSource(v); setPage(1); }}>
+                <SelectTrigger id="payment-source" className="min-w-0 w-full [&>span]:truncate"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="semua">Semua Sumber</SelectItem>
+                  <SelectItem value="pos">POS</SelectItem>
+                  <SelectItem value="manual">Manual</SelectItem>
+                  <SelectItem value="bank_recon">Rekonsiliasi Bank</SelectItem>
+                  <SelectItem value="ocr">OCR Upload</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="payment-date-from" className="mb-1.5 block text-xs font-medium">Dari Tanggal</label>
+              <Input id="payment-date-from" type="date" value={dateFrom} onChange={(e) => { setDateFrom(e.target.value); setPage(1); }} className="min-w-0 w-full text-xs" />
+            </div>
+            <div className="min-w-0">
+              <label htmlFor="payment-date-to" className="mb-1.5 block text-xs font-medium">Sampai Tanggal</label>
+              <Input id="payment-date-to" type="date" value={dateTo} onChange={(e) => { setDateTo(e.target.value); setPage(1); }} className="min-w-0 w-full text-xs" />
             </div>
           </div>
-          {(search || metode !== "semua" || status !== "semua" || source !== "semua" || dateFrom || dateTo) && (
+          {(search || tenant !== "semua" || metode !== "semua" || status !== "semua" || source !== "semua" || dateFrom || dateTo) && (
             <Button variant="ghost" size="sm" onClick={resetFilter} className="mt-2 text-xs h-7">
               Reset Filter
             </Button>
