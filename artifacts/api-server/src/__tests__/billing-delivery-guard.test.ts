@@ -1,6 +1,6 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { db } from "@workspace/db";
-import { usersTable, waLogsTable } from "@workspace/db/schema";
+import { usersTable, waLogsTable, ownerNotificationContacts } from "@workspace/db/schema";
 import { and, eq } from "drizzle-orm";
 import { sendGuardedBilling } from "../lib/billing-delivery-guard";
 
@@ -17,6 +17,7 @@ const id = (i: number) => "00000000-0000-4000-8000-" + String(i).padStart(12,"0"
 const params = { billingScope:{tenantId:tenant,siteId:987654321}, phone, businessName:"Synthetic QA", invoiceNumber:"QA-001" };
 async function clean(){
   await db.delete(waLogsTable).where(eq(waLogsTable.tenantId,tenant));
+  await db.delete(ownerNotificationContacts).where(eq(ownerNotificationContacts.userId,"billing-guard-qa-owner"));
   await db.delete(usersTable).where(eq(usersTable.id,"billing-guard-qa-owner"));
 }
 async function history(status = "sent") {
@@ -30,7 +31,8 @@ beforeEach(async () => {
   vi.unstubAllEnvs();
   mocks.statuses.clear(); mocks.send.mockReset();
   mocks.send.mockResolvedValue({ok:true,queued:true,messageId:id(99)});
-  await db.insert(usersTable).values({id:"billing-guard-qa-owner",name:"QA owner",role:"owner",status:"active",phoneNumber:owner,phoneVerifiedAt:new Date()});
+  await db.insert(usersTable).values({id:"billing-guard-qa-owner",name:"QA owner",role:"owner",status:"active"});
+  await db.insert(ownerNotificationContacts).values({userId:"billing-guard-qa-owner",verifiedPhone:owner,verifiedAt:new Date()});
 });
 afterAll(async()=>{vi.unstubAllEnvs();await clean();});
 describe("receipt-aware billing integration (isolated DB, mocked gateway)", () => {
@@ -47,7 +49,7 @@ describe("receipt-aware billing integration (isolated DB, mocked gateway)", () =
   });
   it("falls back to configured admin group if no verified Owner phone exists",async()=>{
     await history();
-    await db.update(usersTable).set({phoneVerifiedAt:null}).where(eq(usersTable.id,"billing-guard-qa-owner"));
+    await db.update(ownerNotificationContacts).set({verifiedAt:null}).where(eq(ownerNotificationContacts.userId,"billing-guard-qa-owner"));
     vi.stubEnv("ADMIN_WA_GROUP","123456789-987654321@g.us");
     await sendGuardedBilling(params,"QA","reminder");
     await sendGuardedBilling(params,"QA","reminder");

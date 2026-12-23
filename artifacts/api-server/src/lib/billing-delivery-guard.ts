@@ -1,9 +1,10 @@
 import { db } from "@workspace/db";
-import { usersTable, waLogsTable } from "@workspace/db/schema";
+import { waLogsTable } from "@workspace/db/schema";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { getTenantPosMessageStatus, normalizeWhatsappDestination, sendGatewayText, type GatewaySendResult } from "./whatsapp-gateway-client";
 import { detectUndeliveredBilling } from "./billing-delivery-policy";
+import { verifiedOwnerNotificationPhones } from "./owner-notification-contact";
 
 export type BillingScope = { tenantId: number; siteId?: number | null; invoiceId?: number | null };
 type BillingParams = { billingScope?: BillingScope; phone: string; businessName: string; invoiceNumber: string };
@@ -82,10 +83,8 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
         });
       });
     }
-    // Only verified active Owner contacts, never a tenant or another destination.
-    const owners = await db.select({ phone: usersTable.phoneNumber }).from(usersTable)
-      .where(and(eq(usersTable.role,"owner"), eq(usersTable.status,"active"), sql`${usersTable.phoneVerifiedAt} IS NOT NULL`));
-    const destinations = new Set(owners.map(o => o.phone ? normalizeWhatsappDestination(o.phone) : "").filter(p => p !== phone && /^62\d{8,15}$/.test(p)));
+    // Alert-only verified contacts, independent of login. Exclude all tenant contacts.
+    const destinations = new Set((await verifiedOwnerNotificationPhones()).filter(p => p !== phone));
     // Existing approved admin group is the fallback when no Owner phone is verified.
     // Do not guess a number or use unverified account contact details.
     const configuredGroup = process.env.ADMIN_WA_GROUP?.trim() ?? "";

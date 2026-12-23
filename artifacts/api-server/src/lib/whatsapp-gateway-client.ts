@@ -95,6 +95,7 @@ async function sendPayload(
   payload: Record<string, unknown>,
   idempotencyKey?: string,
   path: "/v1/messages" | "/v1/messages/private-document" = "/v1/messages",
+  sensitive = false,
 ): Promise<GatewaySendResult> {
   if (!isCstWaGatewayConfigured()) {
     logger.warn("[wa-gateway] CST_WA_GATEWAY_TOKEN belum dikonfigurasi");
@@ -113,9 +114,9 @@ async function sendPayload(
     const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
 
     if (!res.ok) {
-      const error = responseError(data, res.status);
-      logger.error({ status: res.status, data }, "[wa-gateway] pengiriman gagal");
-      return { ok: false, error, response: data };
+      const error = sensitive ? "CST WA Gateway gagal mengirim verifikasi" : responseError(data, res.status);
+      logger.error(sensitive ? {status:res.status} : { status: res.status, data }, "[wa-gateway] pengiriman gagal");
+      return sensitive ? {ok:false,error} : { ok: false, error, response: data };
     }
 
     const status = String(data["status"] ?? "").toLowerCase();
@@ -139,8 +140,8 @@ async function sendPayload(
       : err instanceof Error
         ? err.message
         : String(err);
-    logger.error({ err }, "[wa-gateway] request gagal");
-    return { ok: false, error };
+    logger.error(sensitive ? {} : { err }, "[wa-gateway] request gagal");
+    return { ok: false, error: sensitive ? "CST WA Gateway gagal mengirim verifikasi" : error };
   }
 }
 
@@ -162,6 +163,14 @@ export async function sendGatewayText(
     },
     idempotencyKey,
   );
+}
+
+/** Sensitive contact challenge: never log/return a provider response that may echo the code. */
+export async function sendGatewayVerificationText(to: string, text: string, key: string): Promise<GatewaySendResult> {
+  const normalized = normalizeWhatsappDestination(to);
+  if (!/^628\d{8,12}$/.test(normalized)) return {ok:false,error:"Invalid verification destination"};
+  const result = await sendPayload({to:normalized,type:"text",text},key,"/v1/messages",true);
+  return {ok:result.ok,queued:result.queued,skipped:result.skipped,messageId:result.messageId};
 }
 
 type GatewayGroupRecord = {
