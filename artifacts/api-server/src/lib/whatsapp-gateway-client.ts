@@ -165,14 +165,6 @@ export async function sendGatewayText(
   );
 }
 
-/** Sensitive contact challenge: never log/return a provider response that may echo the code. */
-export async function sendGatewayVerificationText(to: string, text: string, key: string): Promise<GatewaySendResult> {
-  const normalized = normalizeWhatsappDestination(to);
-  if (!/^628\d{8,12}$/.test(normalized)) return {ok:false,error:"Invalid verification destination"};
-  const result = await sendPayload({to:normalized,type:"text",text},key,"/v1/messages",true);
-  return {ok:result.ok,queued:result.queued,skipped:result.skipped,messageId:result.messageId};
-}
-
 type GatewayGroupRecord = {
   id: string;
   deviceId?: string;

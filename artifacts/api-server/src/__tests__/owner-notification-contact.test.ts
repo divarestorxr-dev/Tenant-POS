@@ -1,4 +1,4 @@
-import {beforeEach,afterEach,afterAll,describe,it,expect,vi} from "vitest";
+import {beforeEach,afterEach,describe,it,expect,vi} from "vitest";
 import express from "express";
 import request from "supertest";
 import {db} from "@workspace/db";
@@ -8,6 +8,7 @@ import router from "../routes/owner-notification-contact";
 import {verifiedOwnerNotificationPhones} from "../lib/owner-notification-contact";
 import {sendGuardedBilling} from "../lib/billing-delivery-guard";
 import {getDefaultSiteId,getDefaultSiteCompanyId} from "./helpers/factory";
+import {lockOwnerContactFixtures} from "./helpers/owner-contact-fixture-lock";
 
 vi.mock("../lib/audit",()=>({logAudit:vi.fn(async()=>{})}));
 const owner="owner-contact-qa-primary",other="owner-contact-qa-other",admin="owner-contact-qa-admin",tenantUser="owner-contact-qa-tenant";
@@ -27,6 +28,8 @@ app.use(router);
 type Post={to:string,text:string,key:string|null};
 let posts:Post[]=[];
 let failTransport=false;
+let validCapability=true;
+let getCapabilityCount=0;
 const start=(phone=contactPhone,user=owner)=>request(app).post(path+"/request").set("x-fixture-user",user).send({phone});
 const verify=(code:string,user=owner)=>request(app).post(path+"/verify").set("x-fixture-user",user).send({code});
 const codeFromGateway=()=>posts.at(-1)!.text.match(/\b\d{8}\b/)![0];
@@ -36,20 +39,33 @@ async function clean(){
   await db.delete(usersTable).where(inArray(usersTable.id,ids));
   await db.delete(tenantsTable).where(eq(tenantsTable.businessName,"owner-contact-qa-tenant-business"));
 }
+let unlock:undefined|(()=>Promise<void>);
 beforeEach(async()=>{
+  unlock=await lockOwnerContactFixtures();
   await clean();
-  posts=[];failTransport=false;
+  posts=[];failTransport=false;validCapability=true;getCapabilityCount=0;
   vi.stubEnv("NODE_ENV","test");vi.stubEnv("APP_ENV","development");
   vi.stubEnv("DISABLE_WHATSAPP_SEND","true");vi.stubEnv("CST_WA_GATEWAY_URL","https://wa.example.test");
-  vi.stubEnv("CST_WA_GATEWAY_TOKEN","fixture-only");vi.stubEnv("OWNER_NOTIFICATION_VERIFICATION_ENABLED","true");
+  vi.stubEnv("CST_WA_GATEWAY_TOKEN","fixture-only");
+  vi.stubEnv("CST_WA_OWNER_PRIVATE_TRANSPORT_ENABLED","true");
+  vi.stubEnv("CST_WA_OWNER_PRIVATE_URL","https://wa.example.test");
+  vi.stubEnv("CST_WA_OWNER_PRIVATE_TOKEN","fixture-private-only");
+  vi.stubEnv("CST_WA_OWNER_PRIVATE_DEVICE_ID","owner-fixture");vi.stubEnv("OWNER_NOTIFICATION_VERIFICATION_ENABLED","true");
   vi.stubEnv("SESSION_SECRET","fixture-only-session-secret-32-characters");vi.stubEnv("ADMIN_WA_GROUP","");
   vi.stubGlobal("fetch",vi.fn(async(input:string|URL|Request,opts?:RequestInit)=>{
     const u=new URL(String(input));expect(u.origin).toBe("https://wa.example.test");
+    if(opts?.method==="GET" && u.pathname==="/v1/owner-private/capabilities"){
+      getCapabilityCount++;
+      expect(new Headers(opts?.headers).get("Authorization")).toBe("Bearer fixture-private-only");
+      return Response.json({contract:"owner-private-v1",groupCopy:!validCapability,verificationRedacted:true,deviceId:"owner-fixture",directOnly:true});
+    }
     if(opts?.method==="GET")return Response.json({status:"sent"});
-    expect(u.pathname).toBe("/v1/messages");expect(opts?.method).toBe("POST");
+    expect(u.pathname).toBe("/v1/owner-private/messages");expect(opts?.method).toBe("POST");
+    expect(new Headers(opts?.headers).get("Authorization")).toBe("Bearer fixture-private-only");
+    expect(opts?.redirect).toBe("error");
     const data=JSON.parse(String(opts?.body));posts.push({to:data.to,text:data.text,key:new Headers(opts?.headers).get("Idempotency-Key")});
     if(failTransport)return Response.json({error:data.text},{status:502});
-    return Response.json({status:"queued",messageId:guid(90+posts.length)});
+    return Response.json({status:"queued",messageId:guid(90+posts.length),contract:"owner-private-v1",groupCopy:false});
   }));
   await db.insert(usersTable).values([
     {id:owner,name:"QA Owner",role:"owner",status:"active",phoneNumber:loginPhone,phoneVerifiedAt:new Date()},
@@ -59,8 +75,10 @@ beforeEach(async()=>{
   ]);
   await db.insert(tenantsTable).values({siteId:await getDefaultSiteId(),companyId:await getDefaultSiteCompanyId(),businessName:"owner-contact-qa-tenant-business",ownerName:"QA",phone:"0"+"6288999000055".slice(2),status:"active"});
 });
-afterEach(()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();});
-afterAll(clean);
+afterEach(async()=>{
+  try {vi.unstubAllGlobals();vi.unstubAllEnvs();await clean();}
+  finally {const release=unlock;unlock=undefined;await release?.();}
+});
 describe("Owner alert-only contact verification (real route/adapter, mocked transport)",()=>{
   it("denies anonymous, non-Owner, stale Owner role and cross-site requests",async()=>{
     expect((await request(app).get(path)).status).toBe(401);
@@ -80,6 +98,18 @@ describe("Owner alert-only contact verification (real route/adapter, mocked tran
     expect((await start()).status).toBe(503);
     expect(posts).toHaveLength(0);
     expect(await db.select().from(contacts).where(eq(contacts.userId,owner))).toHaveLength(0);
+  });
+  it("refuses shared credential, non-private transport and unattested group-copy policy before code POST",async()=>{
+    vi.stubEnv("CST_WA_OWNER_PRIVATE_TOKEN","fixture-only");
+    expect((await start()).status).toBe(503);expect(posts).toHaveLength(0);expect(getCapabilityCount).toBe(0);
+    vi.stubEnv("CST_WA_OWNER_PRIVATE_TOKEN","fixture-private-only");
+    vi.stubEnv("CST_WA_OWNER_PRIVATE_URL","https://wa.example.test/v1/messages");
+    expect((await start()).status).toBe(503);expect(posts).toHaveLength(0);
+    vi.stubEnv("CST_WA_OWNER_PRIVATE_URL","https://wa.example.test");
+    validCapability=false;
+    expect((await start()).status).toBe(503);expect(posts).toHaveLength(0);expect(getCapabilityCount).toBe(1);
+    const [row]=await db.select().from(contacts).where(eq(contacts.userId,owner));
+    expect(row.challengeDigest).toBeNull();expect(row.verifiedPhone).toBeNull();
   });
   it("creates only one challenge, keeps code out of API, verifies only same Owner once, leaves login intact",async()=>{
     const results=await Promise.all([start(),start(),start()]);
@@ -127,13 +157,24 @@ describe("Owner alert-only contact verification (real route/adapter, mocked tran
     const attempts=await Promise.all(Array.from({length:3},()=>sendGuardedBilling(p,"QA billing","reminder")));
     expect(attempts.every(x=>x.skipped)).toBe(true);
     expect((await sendGuardedBilling(p,"QA billing","reminder")).skipped).toBe(true);
-    expect(posts).toHaveLength(1);expect(posts[0].to).toBe(contactPhone);expect(posts[0].key).toMatch(/^tenant-billing-/);
+    expect(posts.map(p=>p.to)).toEqual([contactPhone]);expect(posts[0].key).toMatch(/^tenant-billing-/);
     expect(posts.filter(x=>x.to===tenantPhone)).toHaveLength(0);
     const alerts=await db.select().from(waLogsTable).where(and(eq(waLogsTable.tenantId,tenantId),eq(waLogsTable.messageType,"billing_owner_alert")));
     expect(alerts).toHaveLength(1);
     expect((await request(app).delete(path).set("x-fixture-user",owner)).status).toBe(200);
     expect(await verifiedOwnerNotificationPhones()).not.toContain(contactPhone);
     expect((await sendGuardedBilling(p,"QA billing","reminder")).skipped).toBe(true);expect(posts).toHaveLength(1);
+  });
+  it("alerts each of two active verified recipients once, no tenant POST under concurrent attempts",async()=>{
+    await db.insert(contacts).values([{userId:owner,verifiedPhone:contactPhone,verifiedAt:new Date()},
+      {userId:other,verifiedPhone:nextPhone,verifiedAt:new Date()}]);
+    for(const [n,h] of [[1,90],[2,60],[3,30]])await db.insert(waLogsTable).values({
+      tenantId,siteId:tenantId,phone:tenantPhone,messageType:"billing_delivery_guard",status:"queued",errorMessage:"gateway:"+guid(n),createdAt:new Date(Date.now()-h*3600000)});
+    const p={billingScope:{tenantId,siteId:tenantId},phone:tenantPhone,businessName:"Synthetic QA",invoiceNumber:"QA-OWNER-MULTI"};
+    const a=await Promise.all(Array.from({length:8},()=>sendGuardedBilling(p,"QA billing","reminder")));
+    expect(a.every(x=>x.skipped)).toBe(true);
+    expect(posts.map(x=>x.to).sort()).toEqual([contactPhone,nextPhone].sort());
+    expect(new Set(posts.map(x=>x.key)).size).toBe(2);
   });
   it("mounts the actual API behind a real synthetic Owner session and keeps login number unchanged",async()=>{
     const {default:actualApp}=await import("../app");

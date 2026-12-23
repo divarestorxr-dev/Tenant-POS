@@ -2,9 +2,10 @@ import { db } from "@workspace/db";
 import { waLogsTable } from "@workspace/db/schema";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
-import { getTenantPosMessageStatus, normalizeWhatsappDestination, sendGatewayText, type GatewaySendResult } from "./whatsapp-gateway-client";
+import { getTenantPosMessageStatus, isCstWaGatewayConfigured, normalizeWhatsappDestination, sendGatewayText, type GatewaySendResult } from "./whatsapp-gateway-client";
 import { detectUndeliveredBilling } from "./billing-delivery-policy";
 import { verifiedOwnerNotificationPhones } from "./owner-notification-contact";
+import { ownerPrivateTransportAvailable, sendPrivateOwnerText } from "./owner-private-whatsapp";
 
 export type BillingScope = { tenantId: number; siteId?: number | null; invoiceId?: number | null };
 type BillingParams = { billingScope?: BillingScope; phone: string; businessName: string; invoiceNumber: string };
@@ -90,6 +91,9 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
     const configuredGroup = process.env.ADMIN_WA_GROUP?.trim() ?? "";
     if (destinations.size === 0 && /^[0-9]+(?:-[0-9]+)?@g\.us$/.test(configuredGroup)) destinations.add(configuredGroup);
     for (const ownerPhone of destinations) {
+      const isGroup = ownerPhone.endsWith("@g.us");
+      // Do not consume a direct alert claim when the reviewed private transport is absent.
+      if (!isGroup && !ownerPrivateTransportAvailable()) continue;
       const marker = key("owner|" + scope.tenantId + "|" + phone + "|" + episode + "|" + ownerPhone);
       const claim = await db.transaction(async tx => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(${scope.tenantId}::bigint)`);
@@ -106,7 +110,9 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
       });
       if (!claim) continue;
       // An ambiguous submission must not be replayed. The dashboard hold remains visible.
-      const alert = await sendGatewayText(ownerPhone, "Peringatan Tenant POS: indikasi WA penagihan belum diterima untuk " + params.businessName + ". Pengingat dijeda; periksa dashboard/riwayat dan tindak lanjuti melalui prosedur resmi. Pemblokiran belum terkonfirmasi.", marker);
+      const alertText = "Peringatan Tenant POS: indikasi WA penagihan belum diterima untuk " + params.businessName + ". Pengingat dijeda; periksa dashboard/riwayat dan tindak lanjuti melalui prosedur resmi. Pemblokiran belum terkonfirmasi.";
+      const alert = isGroup ? await sendGatewayText(ownerPhone, alertText, marker)
+        : await sendPrivateOwnerText(ownerPhone, alertText, marker, "alert");
       const alertId = alert.messageId && /^[0-9a-f-]{16,64}$/i.test(alert.messageId) ? alert.messageId : null;
       await db.update(waLogsTable).set({status:alert.skipped ? "skipped" : alert.ok ? "queued" : "uncertain",
         errorMessage: alertId ? marker + "|gateway:" + alertId : marker,
@@ -114,23 +120,87 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
     }
     return { ok: true, skipped: true, error: "Indikasi WA belum diterima; penagihan dijeda untuk review Owner" };
   }
+  // Keep the existing key exactly stable across rollout (including site behavior).
+  // Different invoice numbers or billing kinds are distinct business messages.
   const day = new Date().toLocaleDateString("en-CA", {timeZone:"Asia/Jakarta"});
-  // Stable per invoice/recipient/day, including manual and scheduled entry points.
   const idem = key([scope.tenantId, phone, params.invoiceNumber, kind, day].join("|"));
-  const result = await sendGatewayText(phone, message, idem);
-  const messageId = result.messageId ?? null;
-  if (result.ok && !result.skipped && messageId && /^[0-9a-f-]{16,64}$/i.test(messageId)) {
-    await db.transaction(async tx => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(${scope.tenantId}::bigint)`);
+  const claimPrefix = "billing-claim-v1:" + digest([scope.tenantId,phone,params.invoiceNumber,kind].join("|")) + ":";
+  const marker = claimPrefix + idem;
+  if (!isCstWaGatewayConfigured()) return {ok:true,skipped:true,error:"Transport WA tidak tersedia"};
+  const sameDay = sql`(${waLogsTable.errorMessage} = ${marker} OR ${waLogsTable.errorMessage} LIKE ${marker+"|gateway:%"})`;
+  const unresolved = and(eq(waLogsTable.tenantId,scope.tenantId),eq(waLogsTable.phone,phone),
+    eq(waLogsTable.messageType,"billing_send_claim"),sql`${waLogsTable.errorMessage} LIKE ${claimPrefix+"%"}`,
+    inArray(waLogsTable.status,["claimed","queued","uncertain"]));
+  const skip = (reason:string): GatewaySendResult => ({ok:true,skipped:true,error:reason});
+  // Fast path avoids dispatching even a second POST for a same-day request.
+  if ((await db.select({id:waLogsTable.id}).from(waLogsTable).where(and(
+    eq(waLogsTable.tenantId,scope.tenantId),eq(waLogsTable.messageType,"billing_send_claim"),sameDay,
+  )).limit(1)).length) return skip("WA penagihan sudah diklaim hari ini");
+
+  // Previous-day ambiguous attempts must not be retried under a fresh key.
+  // A persisted positive receipt can release that guard, never failed/unknown.
+  // No known ID means manual reconciliation (e.g. crash between POST and ACK).
+  const older = await db.select().from(waLogsTable).where(unresolved).orderBy(desc(waLogsTable.id)).limit(12);
+  for (const prior of older) {
+    const messageId = prior.errorMessage?.match(/\|gateway:([0-9a-f-]{16,64})$/i)?.[1];
+    if (!messageId) continue;
+    const status = await getTenantPosMessageStatus(messageId);
+    if (["sent","delivered","read"].includes(status)) {
+      await db.update(waLogsTable).set({status}).where(and(eq(waLogsTable.id,prior.id),eq(waLogsTable.status,prior.status)));
+    }
+  }
+  // Linearization point: new holds and send reservations share tenant advisory lock.
+  // A pre-existing in-flight attempt is not cancellable, but all later claims stop.
+  // Persist before network I/O. Never hold a DB transaction across gateway calls.
+  const claim = await db.transaction(async tx => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(${scope.tenantId}::bigint)`);
+    const held = await tx.select({id:waLogsTable.id}).from(waLogsTable).where(and(
+      eq(waLogsTable.tenantId,scope.tenantId),scope.siteId == null ? undefined : eq(waLogsTable.siteId,scope.siteId),
+      eq(waLogsTable.phone,phone),eq(waLogsTable.messageType,"billing_delivery_hold"),eq(waLogsTable.status,"suspected"),
+    )).limit(1);
+    if (held.length) return {reason:"Indikasi WA belum diterima; penagihan dijeda untuk review Owner"} as const;
+    const duplicate = await tx.select({id:waLogsTable.id}).from(waLogsTable).where(and(
+      eq(waLogsTable.tenantId,scope.tenantId),eq(waLogsTable.messageType,"billing_send_claim"),sameDay,
+    )).limit(1);
+    if (duplicate.length) return {reason:"WA penagihan sudah diklaim hari ini"} as const;
+    const pending = await tx.select({id:waLogsTable.id}).from(waLogsTable).where(unresolved).limit(1);
+    if (pending.length) return {reason:"Status pengiriman WA sebelumnya belum terkonfirmasi; review diperlukan"} as const;
+    const [row] = await tx.insert(waLogsTable).values({
+      tenantId:scope.tenantId,siteId:scope.siteId??null,invoiceId:scope.invoiceId??null,phone,
+      messageType:"billing_send_claim",status:"claimed",errorMessage:marker,sentBy:"billing_guard",
+    }).returning({id:waLogsTable.id});
+    return {id:row.id} as const;
+  });
+  if ("reason" in claim) return skip(claim.reason!);
+
+  let result: GatewaySendResult;
+  try { result = await sendGatewayText(phone,message,idem); }
+  catch { result = {ok:false,error:"Pengiriman WA tidak terkonfirmasi"}; }
+  const responseId = typeof (result.response as {messageId?:unknown}|undefined)?.messageId === "string"
+    ? (result.response as {messageId:string}).messageId : null;
+  const candidateId = result.messageId ?? responseId;
+  const messageId = candidateId && /^[0-9a-f-]{16,64}$/i.test(candidateId) ? candidateId : null;
+  const accepted = result.ok && result.queued === true && !result.skipped && messageId !== null;
+  // If this transaction fails after POST, the still-durable claimed row blocks replay.
+  await db.transaction(async tx => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(${scope.tenantId}::bigint)`);
+    await tx.update(waLogsTable).set({
+      status:accepted?"queued":"uncertain",errorMessage:messageId?marker+"|gateway:"+messageId:marker,
+    }).where(and(eq(waLogsTable.id,claim.id),eq(waLogsTable.status,"claimed")));
+    if (accepted) {
       const prior = await tx.select({id:waLogsTable.id}).from(waLogsTable).where(and(
         eq(waLogsTable.tenantId,scope.tenantId),eq(waLogsTable.phone,phone),
         eq(waLogsTable.messageType,"billing_delivery_guard"),eq(waLogsTable.errorMessage,"gateway:"+messageId),
       )).limit(1);
       if (!prior.length) await tx.insert(waLogsTable).values({
-        tenantId: scope.tenantId, siteId: scope.siteId ?? null, invoiceId: scope.invoiceId ?? null,
-        phone, messageType: "billing_delivery_guard", status: "queued", errorMessage: "gateway:" + messageId, sentBy: "billing_guard",
+        tenantId:scope.tenantId,siteId:scope.siteId??null,invoiceId:scope.invoiceId??null,
+        phone,messageType:"billing_delivery_guard",status:"queued",errorMessage:"gateway:"+messageId,sentBy:"billing_guard",
       });
-    });
-  }
+    }
+  });
+  if (!accepted) return {ok:false,error:"Pengiriman WA tidak terkonfirmasi; tidak dikirim ulang otomatis"};
+  // A gateway duplicate can occur on deployment when the previous version already
+  // used the stable key. Do not let callers count it or copy it to an admin group again.
+  if (result.duplicate) return skip("WA penagihan sudah terdaftar di Gateway");
   return result;
 }
