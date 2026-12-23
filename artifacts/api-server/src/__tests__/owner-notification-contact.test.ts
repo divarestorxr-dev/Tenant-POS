@@ -1,4 +1,4 @@
-import {beforeEach,afterEach,afterAll,describe,it,expect,vi} from "vitest";
+import {beforeEach,afterEach,describe,it,expect,vi} from "vitest";
 import express from "express";
 import request from "supertest";
 import {db} from "@workspace/db";
@@ -8,6 +8,7 @@ import router from "../routes/owner-notification-contact";
 import {verifiedOwnerNotificationPhones} from "../lib/owner-notification-contact";
 import {sendGuardedBilling} from "../lib/billing-delivery-guard";
 import {getDefaultSiteId,getDefaultSiteCompanyId} from "./helpers/factory";
+import {lockOwnerContactFixtures} from "./helpers/owner-contact-fixture-lock";
 
 vi.mock("../lib/audit",()=>({logAudit:vi.fn(async()=>{})}));
 const owner="owner-contact-qa-primary",other="owner-contact-qa-other",admin="owner-contact-qa-admin",tenantUser="owner-contact-qa-tenant";
@@ -38,7 +39,9 @@ async function clean(){
   await db.delete(usersTable).where(inArray(usersTable.id,ids));
   await db.delete(tenantsTable).where(eq(tenantsTable.businessName,"owner-contact-qa-tenant-business"));
 }
+let unlock:undefined|(()=>Promise<void>);
 beforeEach(async()=>{
+  unlock=await lockOwnerContactFixtures();
   await clean();
   posts=[];failTransport=false;validCapability=true;getCapabilityCount=0;
   vi.stubEnv("NODE_ENV","test");vi.stubEnv("APP_ENV","development");
@@ -72,8 +75,10 @@ beforeEach(async()=>{
   ]);
   await db.insert(tenantsTable).values({siteId:await getDefaultSiteId(),companyId:await getDefaultSiteCompanyId(),businessName:"owner-contact-qa-tenant-business",ownerName:"QA",phone:"0"+"6288999000055".slice(2),status:"active"});
 });
-afterEach(()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();});
-afterAll(clean);
+afterEach(async()=>{
+  try {vi.unstubAllGlobals();vi.unstubAllEnvs();await clean();}
+  finally {const release=unlock;unlock=undefined;await release?.();}
+});
 describe("Owner alert-only contact verification (real route/adapter, mocked transport)",()=>{
   it("denies anonymous, non-Owner, stale Owner role and cross-site requests",async()=>{
     expect((await request(app).get(path)).status).toBe(401);
@@ -152,13 +157,24 @@ describe("Owner alert-only contact verification (real route/adapter, mocked tran
     const attempts=await Promise.all(Array.from({length:3},()=>sendGuardedBilling(p,"QA billing","reminder")));
     expect(attempts.every(x=>x.skipped)).toBe(true);
     expect((await sendGuardedBilling(p,"QA billing","reminder")).skipped).toBe(true);
-    expect(posts).toHaveLength(1);expect(posts[0].to).toBe(contactPhone);expect(posts[0].key).toMatch(/^tenant-billing-/);
+    expect(posts.map(p=>p.to)).toEqual([contactPhone]);expect(posts[0].key).toMatch(/^tenant-billing-/);
     expect(posts.filter(x=>x.to===tenantPhone)).toHaveLength(0);
     const alerts=await db.select().from(waLogsTable).where(and(eq(waLogsTable.tenantId,tenantId),eq(waLogsTable.messageType,"billing_owner_alert")));
     expect(alerts).toHaveLength(1);
     expect((await request(app).delete(path).set("x-fixture-user",owner)).status).toBe(200);
     expect(await verifiedOwnerNotificationPhones()).not.toContain(contactPhone);
     expect((await sendGuardedBilling(p,"QA billing","reminder")).skipped).toBe(true);expect(posts).toHaveLength(1);
+  });
+  it("alerts each of two active verified recipients once, no tenant POST under concurrent attempts",async()=>{
+    await db.insert(contacts).values([{userId:owner,verifiedPhone:contactPhone,verifiedAt:new Date()},
+      {userId:other,verifiedPhone:nextPhone,verifiedAt:new Date()}]);
+    for(const [n,h] of [[1,90],[2,60],[3,30]])await db.insert(waLogsTable).values({
+      tenantId,siteId:tenantId,phone:tenantPhone,messageType:"billing_delivery_guard",status:"queued",errorMessage:"gateway:"+guid(n),createdAt:new Date(Date.now()-h*3600000)});
+    const p={billingScope:{tenantId,siteId:tenantId},phone:tenantPhone,businessName:"Synthetic QA",invoiceNumber:"QA-OWNER-MULTI"};
+    const a=await Promise.all(Array.from({length:8},()=>sendGuardedBilling(p,"QA billing","reminder")));
+    expect(a.every(x=>x.skipped)).toBe(true);
+    expect(posts.map(x=>x.to).sort()).toEqual([contactPhone,nextPhone].sort());
+    expect(new Set(posts.map(x=>x.key)).size).toBe(2);
   });
   it("mounts the actual API behind a real synthetic Owner session and keeps login number unchanged",async()=>{
     const {default:actualApp}=await import("../app");

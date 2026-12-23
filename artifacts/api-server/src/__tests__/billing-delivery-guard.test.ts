@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
@@ -6,6 +6,7 @@ import { db } from "@workspace/db";
 import { usersTable, waLogsTable, ownerNotificationContacts } from "@workspace/db/schema";
 import { and, eq } from "drizzle-orm";
 import { sendGuardedBilling } from "../lib/billing-delivery-guard";
+import { lockOwnerContactFixtures } from "./helpers/owner-contact-fixture-lock";
 
 const mocks = vi.hoisted(() => ({ statuses: new Map<string,string>(), send: vi.fn(), privateSend:vi.fn(), privateAvailable:vi.fn(()=>true) }));
 vi.mock("../lib/whatsapp-gateway-client", async (importOriginal) => ({
@@ -31,7 +32,9 @@ async function history(status = "sent") {
     await db.insert(waLogsTable).values({tenantId:tenant,siteId:tenant,phone,messageType:"billing_delivery_guard",status:"queued",errorMessage:"gateway:"+id(i),createdAt:new Date(Date.now()-hour*3600000)});
   }
 }
+let unlock:undefined|(()=>Promise<void>);
 beforeEach(async () => {
+  unlock=await lockOwnerContactFixtures();
   await clean();
   vi.unstubAllEnvs();
   mocks.statuses.clear(); mocks.send.mockReset(); mocks.privateSend.mockReset(); mocks.privateAvailable.mockReset(); mocks.privateAvailable.mockReturnValue(true);
@@ -40,7 +43,10 @@ beforeEach(async () => {
   await db.insert(usersTable).values({id:"billing-guard-qa-owner",name:"QA owner",role:"owner",status:"active"});
   await db.insert(ownerNotificationContacts).values({userId:"billing-guard-qa-owner",verifiedPhone:owner,verifiedAt:new Date()});
 });
-afterAll(async()=>{vi.unstubAllEnvs();await clean();});
+afterEach(async()=>{
+  try {vi.unstubAllEnvs();await clean();}
+  finally {const release=unlock;unlock=undefined;await release?.();}
+});
 describe("receipt-aware billing integration (isolated DB, mocked gateway)", () => {
   it("holds billing, claims one owner alert, and deduplicates repeated runs", async()=>{
     await history();
