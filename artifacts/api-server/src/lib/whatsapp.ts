@@ -9,6 +9,7 @@ import { db } from "@workspace/db";
 import { usersTable, systemSettingsTable, waLogsTable } from "@workspace/db/schema";
 import { sql, and, inArray, eq } from "drizzle-orm";
 import { logger } from "./logger";
+import { sendGuardedBilling, type BillingScope } from "./billing-delivery-guard";
 import {
   sendGatewayGroupText,
   sendGatewayMedia,
@@ -209,6 +210,7 @@ export async function sendWaWithFile(phone: string, message: string, fileUrl: st
 // ─── Template Pesan ──────────────────────────────────────────────────────────
 
 export interface InvoiceNotifParams {
+  billingScope?: BillingScope;
   ownerName: string;
   businessName: string;
   invoiceNumber: string;
@@ -231,6 +233,7 @@ export interface PaymentConfirmParams {
 }
 
 export interface OverdueReminderParams {
+  billingScope?: BillingScope;
   ownerName: string;
   businessName: string;
   invoiceNumber: string;
@@ -266,10 +269,13 @@ export async function sendInvoiceNotification(params: InvoiceNotifParams): Promi
     `Terima kasih 🙏\n` +
     `_${company}_`;
 
-  return sendMessage(params.phone, message);
+  if (isWhatsappDeliveryDisabled()) return { ok: true, skipped: true };
+  const result = await sendGuardedBilling(params, message, "invoice");
+  return { ok: result.ok, skipped: result.skipped, pending: result.queued, response: result.response, error: result.error };
 }
 
 export interface DueReminderParams {
+  billingScope?: BillingScope;
   ownerName: string;
   businessName: string;
   invoiceNumber: string;
@@ -310,7 +316,9 @@ export async function sendDueReminder(params: DueReminderParams): Promise<WaResu
     `Hubungi kami jika ada pertanyaan. Terima kasih 🙏\n` +
     `_${company}_`;
 
-  return sendMessage(params.phone, message);
+  if (isWhatsappDeliveryDisabled()) return { ok: true, skipped: true };
+  const result = await sendGuardedBilling(params, message, "reminder");
+  return { ok: result.ok, skipped: result.skipped, pending: result.queued, response: result.response, error: result.error };
 }
 
 /**
@@ -936,7 +944,9 @@ export async function sendOverdueReminder(params: OverdueReminderParams): Promis
     `Terima kasih. 🙏\n` +
     `_${company}_`;
 
-  return sendMessage(params.phone, message);
+  if (isWhatsappDeliveryDisabled()) return { ok: true, skipped: true };
+  const result = await sendGuardedBilling(params, message, "reminder");
+  return { ok: result.ok, skipped: result.skipped, pending: result.queued, response: result.response, error: result.error };
 }
 
 // ─── Admin Group Notification ─────────────────────────────────────────────────
@@ -1144,6 +1154,7 @@ export async function notifyAdminGroup(params: AdminGroupPaymentParams): Promise
 // ─── Invoice Konsolidasi ──────────────────────────────────────────────────────
 
 export interface ConsolidatedInvoiceWaParams {
+  billingScope?: BillingScope;
   phone: string;
   ownerName: string;
   businessName: string;
@@ -1205,5 +1216,7 @@ export async function sendConsolidatedInvoiceNotification(
     `Terima kasih 🙏\n` +
     `_${company}_`;
 
-  return sendMessage(params.phone, message);
+  if (isWhatsappDeliveryDisabled()) return { ok: true, skipped: true };
+  const result = await sendGuardedBilling(params, message, "consolidated");
+  return { ok: result.ok, skipped: result.skipped, pending: result.queued, response: result.response, error: result.error };
 }

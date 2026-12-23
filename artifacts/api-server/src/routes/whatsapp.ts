@@ -90,6 +90,7 @@ router.post("/whatsapp/invoice/:id/send", async (req, res) => {
     const [invoice] = await db
       .select({
         id: tenantInvoicesTable.id,
+        billingSiteId: tenantInvoicesTable.siteId,
         invoiceNumber: tenantInvoicesTable.invoiceNumber,
         periodStart: tenantInvoicesTable.periodStart,
         periodEnd: tenantInvoicesTable.periodEnd,
@@ -160,6 +161,7 @@ router.post("/whatsapp/invoice/:id/send", async (req, res) => {
 
     const companyName = await getSiteCompanyName(req.siteId);
     const result = await sendInvoiceNotification({
+      billingScope: { tenantId: invoice.tenantId, siteId: invoice.billingSiteId, invoiceId: invoice.id },
       ownerName: invoice.ownerName,
       businessName: invoice.businessName,
       invoiceNumber: invoice.invoiceNumber,
@@ -174,7 +176,7 @@ router.post("/whatsapp/invoice/:id/send", async (req, res) => {
     const sentBy = (req.user as { email?: string } | undefined)?.email ?? null;
     if (result.skipped) {
       await logWa({ siteId: req.siteId, tenantId: invoice.tenantId, invoiceId: id, phone: invoice.phone, messageType: "invoice", status: "skipped", sentBy });
-      res.json({ ok: true, skipped: true, paymentLink: paymentLink ?? null, message: "CST WA Gateway belum dikonfigurasi. Pesan tidak terkirim." });
+      res.json({ ok: true, skipped: true, paymentLink: paymentLink ?? null, message: result.error ?? "CST WA Gateway belum dikonfigurasi. Pesan tidak terkirim." });
       return;
     }
 
@@ -209,6 +211,7 @@ router.post("/whatsapp/invoice/:id/overdue-reminder", async (req, res) => {
     const [invoice] = await db
       .select({
         id: tenantInvoicesTable.id,
+        billingSiteId: tenantInvoicesTable.siteId,
         tenantId: tenantInvoicesTable.tenantId,
         invoiceNumber: tenantInvoicesTable.invoiceNumber,
         dueDate: tenantInvoicesTable.dueDate,
@@ -245,6 +248,7 @@ router.post("/whatsapp/invoice/:id/overdue-reminder", async (req, res) => {
 
     const companyNameOverdue = await getSiteCompanyName(req.siteId);
     const result = await sendOverdueReminder({
+      billingScope: { tenantId: invoice.tenantId, siteId: invoice.billingSiteId, invoiceId: invoice.id },
       ownerName: invoice.ownerName,
       businessName: invoice.businessName,
       invoiceNumber: invoice.invoiceNumber,
@@ -258,7 +262,7 @@ router.post("/whatsapp/invoice/:id/overdue-reminder", async (req, res) => {
     const sentBy = (req.user as { email?: string } | undefined)?.email ?? null;
     if (result.skipped) {
       await logWa({ siteId: req.siteId, tenantId: invoice.tenantId ?? null, invoiceId: id, phone: invoice.phone, messageType: "overdue_reminder", status: "skipped", sentBy });
-      res.json({ ok: true, skipped: true, message: "CST WA Gateway belum dikonfigurasi. Pesan tidak terkirim." });
+      res.json({ ok: true, skipped: true, message: result.error ?? "CST WA Gateway belum dikonfigurasi. Pesan tidak terkirim." });
       return;
     }
 
@@ -293,6 +297,8 @@ router.post("/whatsapp/blast-overdue", async (req, res) => {
     const overdueInvoices = await db
       .select({
         id: tenantInvoicesTable.id,
+        billingSiteId: tenantInvoicesTable.siteId,
+        billingTenantId: tenantInvoicesTable.tenantId,
         invoiceNumber: tenantInvoicesTable.invoiceNumber,
         dueDate: tenantInvoicesTable.dueDate,
         totalAmount: tenantInvoicesTable.totalAmount,
@@ -303,7 +309,7 @@ router.post("/whatsapp/blast-overdue", async (req, res) => {
       })
       .from(tenantInvoicesTable)
       .innerJoin(tenantsTable, eq(tenantInvoicesTable.tenantId, tenantsTable.id))
-      .where(eq(tenantInvoicesTable.status, "overdue"));
+      .where(and(eq(tenantInvoicesTable.status, "overdue"), sql`COALESCE(${tenantInvoicesTable.outstandingAmount}, 0)::numeric > 0`, siteIdForCheck == null ? undefined : eq(tenantInvoicesTable.siteId, siteIdForCheck)));
 
     if (overdueInvoices.length === 0) {
       res.json({ ok: true, sent: 0, message: "Tidak ada invoice overdue." });
@@ -313,6 +319,7 @@ router.post("/whatsapp/blast-overdue", async (req, res) => {
     let sent = 0;
     let failed = 0;
     let skipped = false;
+    let held = 0;
     const sentBy = (req.user as { email?: string } | undefined)?.email ?? null;
 
     for (const invoice of overdueInvoices) {
@@ -325,6 +332,7 @@ router.post("/whatsapp/blast-overdue", async (req, res) => {
 
       const blastCompanyName = await getSiteCompanyName(req.siteId);
       const result = await sendOverdueReminder({
+        billingScope: { tenantId: invoice.billingTenantId, siteId: invoice.billingSiteId, invoiceId: invoice.id },
         ownerName: invoice.ownerName,
         businessName: invoice.businessName,
         invoiceNumber: invoice.invoiceNumber,
@@ -337,6 +345,7 @@ router.post("/whatsapp/blast-overdue", async (req, res) => {
 
       if (result.skipped) {
         await logWa({ siteId: req.siteId, phone: invoice.phone, messageType: "blast_overdue", status: "skipped", sentBy });
+        if (result.error?.startsWith("Indikasi WA")) { held++; continue; }
         skipped = true; break;
       }
       if (result.ok) {
@@ -353,8 +362,8 @@ router.post("/whatsapp/blast-overdue", async (req, res) => {
       return;
     }
 
-    res.json({ ok: true, sent, failed, total: overdueInvoices.length,
-      message: `Blast selesai: ${sent} terkirim, ${failed} gagal dari ${overdueInvoices.length} invoice overdue.` });
+    res.json({ ok: true, sent, failed, held, total: overdueInvoices.length,
+      message: `Blast selesai: ${sent} diajukan, ${held} dijeda, ${failed} gagal dari ${overdueInvoices.length} invoice overdue.` });
   } catch (err) {
     res.status(500).json({ error: "Terjadi kesalahan server" });
   }
@@ -384,6 +393,8 @@ router.post("/whatsapp/blast-link-unpaid", async (req, res) => {
     const unpaidInvoices = await db
       .select({
         id: tenantInvoicesTable.id,
+        billingSiteId: tenantInvoicesTable.siteId,
+        billingTenantId: tenantInvoicesTable.tenantId,
         invoiceNumber: tenantInvoicesTable.invoiceNumber,
         periodStart: tenantInvoicesTable.periodStart,
         periodEnd: tenantInvoicesTable.periodEnd,
@@ -409,6 +420,7 @@ router.post("/whatsapp/blast-link-unpaid", async (req, res) => {
     let sent = 0;
     let failed = 0;
     let skipped = false;
+    let held = 0;
     let lastError: string | undefined;
     const sentBy = (req.user as { email?: string } | undefined)?.email ?? null;
 
@@ -439,6 +451,7 @@ router.post("/whatsapp/blast-link-unpaid", async (req, res) => {
 
       const linkCompanyName = await getSiteCompanyName(siteId);
       const result = await sendInvoiceNotification({
+        billingScope: { tenantId: invoice.billingTenantId, siteId: invoice.billingSiteId, invoiceId: invoice.id },
         ownerName: invoice.ownerName,
         businessName: invoice.businessName,
         invoiceNumber: invoice.invoiceNumber,
@@ -452,6 +465,7 @@ router.post("/whatsapp/blast-link-unpaid", async (req, res) => {
 
       if (result.skipped) {
         await logWa({ siteId, phone: invoice.phone, messageType: "blast_link", status: "skipped", sentBy });
+        if (result.error?.startsWith("Indikasi WA")) { held++; continue; }
         skipped = true; break;
       }
       if (result.ok) {
@@ -469,10 +483,10 @@ router.post("/whatsapp/blast-link-unpaid", async (req, res) => {
     }
 
     res.json({
-      ok: true, sent, failed, total: unpaidInvoices.length,
+      ok: true, sent, failed, held, total: unpaidInvoices.length,
       message: failed > 0
-        ? `Blast link selesai: ${sent} terkirim, ${failed} gagal. ${lastError ?? ""}`
-        : `Blast link selesai: ${sent} terkirim dari ${unpaidInvoices.length} invoice belum lunas.`,
+        ? `Blast link selesai: ${sent} diajukan, ${held} dijeda, ${failed} gagal. ${lastError ?? ""}`
+        : `Blast link selesai: ${sent} diajukan, ${held} dijeda dari ${unpaidInvoices.length} invoice belum lunas.`,
     });
   } catch (err) {
     res.status(500).json({ error: "Terjadi kesalahan server" });
