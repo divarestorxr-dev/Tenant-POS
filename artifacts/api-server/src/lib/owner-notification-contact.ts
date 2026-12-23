@@ -2,7 +2,7 @@ import { createHmac, randomInt, randomUUID, timingSafeEqual } from "node:crypto"
 import { db } from "@workspace/db";
 import { ownerNotificationContacts as contacts, tenantsTable, usersTable } from "@workspace/db/schema";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
-import { isCstWaGatewayConfigured, sendGatewayVerificationText } from "./whatsapp-gateway-client";
+import { ownerPrivateTransportAvailable, sendPrivateOwnerText } from "./owner-private-whatsapp";
 
 const TTL = 5 * 60_000;
 const WINDOW = 60 * 60_000;
@@ -28,7 +28,7 @@ function secret(): string | null {
 
 export function ownerVerificationAvailable(): boolean {
   return process.env.OWNER_NOTIFICATION_VERIFICATION_ENABLED === "true" &&
-    Boolean(secret()) && isCstWaGatewayConfigured();
+    Boolean(secret()) && ownerPrivateTransportAvailable();
 }
 function digest(key: string, userId: string, phone: string, challenge: string, code: string): string {
   return createHmac("sha256", key).update(JSON.stringify(["owner-notification-v1", userId, phone, challenge, code])).digest("hex");
@@ -107,9 +107,9 @@ export async function requestOwnerContactVerification(userId: string, rawPhone: 
   });
   if (!reserved.ok) return reserved;
   // Never return the code to the browser or log it. Same challenge has one stable send key.
-  const sent = await sendGatewayVerificationText(phone,
+  const sent = await sendPrivateOwnerText(phone,
     "Kode verifikasi kontak notifikasi Owner Tenant POS: " + code +
-    ". Berlaku 5 menit. Bukan kode login. Jangan bagikan kepada siapa pun.", "owner-contact-" + challenge);
+    ". Berlaku 5 menit. Bukan kode login. Jangan bagikan kepada siapa pun.", "owner-contact-" + challenge, "verification");
   const queued = sent.ok && sent.queued === true && !sent.skipped;
   await db.update(contacts).set(queued ? {deliveryState:"queued"} : {...emptyChallenge,deliveryState:"failed"})
     .where(and(eq(contacts.userId,userId),eq(contacts.challengeId,challenge)));

@@ -27,6 +27,8 @@ app.use(router);
 type Post={to:string,text:string,key:string|null};
 let posts:Post[]=[];
 let failTransport=false;
+let validCapability=true;
+let getCapabilityCount=0;
 const start=(phone=contactPhone,user=owner)=>request(app).post(path+"/request").set("x-fixture-user",user).send({phone});
 const verify=(code:string,user=owner)=>request(app).post(path+"/verify").set("x-fixture-user",user).send({code});
 const codeFromGateway=()=>posts.at(-1)!.text.match(/\b\d{8}\b/)![0];
@@ -38,18 +40,29 @@ async function clean(){
 }
 beforeEach(async()=>{
   await clean();
-  posts=[];failTransport=false;
+  posts=[];failTransport=false;validCapability=true;getCapabilityCount=0;
   vi.stubEnv("NODE_ENV","test");vi.stubEnv("APP_ENV","development");
   vi.stubEnv("DISABLE_WHATSAPP_SEND","true");vi.stubEnv("CST_WA_GATEWAY_URL","https://wa.example.test");
-  vi.stubEnv("CST_WA_GATEWAY_TOKEN","fixture-only");vi.stubEnv("OWNER_NOTIFICATION_VERIFICATION_ENABLED","true");
+  vi.stubEnv("CST_WA_GATEWAY_TOKEN","fixture-only");
+  vi.stubEnv("CST_WA_OWNER_PRIVATE_TRANSPORT_ENABLED","true");
+  vi.stubEnv("CST_WA_OWNER_PRIVATE_URL","https://wa.example.test");
+  vi.stubEnv("CST_WA_OWNER_PRIVATE_TOKEN","fixture-private-only");
+  vi.stubEnv("CST_WA_OWNER_PRIVATE_DEVICE_ID","owner-fixture");vi.stubEnv("OWNER_NOTIFICATION_VERIFICATION_ENABLED","true");
   vi.stubEnv("SESSION_SECRET","fixture-only-session-secret-32-characters");vi.stubEnv("ADMIN_WA_GROUP","");
   vi.stubGlobal("fetch",vi.fn(async(input:string|URL|Request,opts?:RequestInit)=>{
     const u=new URL(String(input));expect(u.origin).toBe("https://wa.example.test");
+    if(opts?.method==="GET" && u.pathname==="/v1/owner-private/capabilities"){
+      getCapabilityCount++;
+      expect(new Headers(opts?.headers).get("Authorization")).toBe("Bearer fixture-private-only");
+      return Response.json({contract:"owner-private-v1",groupCopy:!validCapability,verificationRedacted:true,deviceId:"owner-fixture",directOnly:true});
+    }
     if(opts?.method==="GET")return Response.json({status:"sent"});
-    expect(u.pathname).toBe("/v1/messages");expect(opts?.method).toBe("POST");
+    expect(u.pathname).toBe("/v1/owner-private/messages");expect(opts?.method).toBe("POST");
+    expect(new Headers(opts?.headers).get("Authorization")).toBe("Bearer fixture-private-only");
+    expect(opts?.redirect).toBe("error");
     const data=JSON.parse(String(opts?.body));posts.push({to:data.to,text:data.text,key:new Headers(opts?.headers).get("Idempotency-Key")});
     if(failTransport)return Response.json({error:data.text},{status:502});
-    return Response.json({status:"queued",messageId:guid(90+posts.length)});
+    return Response.json({status:"queued",messageId:guid(90+posts.length),contract:"owner-private-v1",groupCopy:false});
   }));
   await db.insert(usersTable).values([
     {id:owner,name:"QA Owner",role:"owner",status:"active",phoneNumber:loginPhone,phoneVerifiedAt:new Date()},
@@ -80,6 +93,18 @@ describe("Owner alert-only contact verification (real route/adapter, mocked tran
     expect((await start()).status).toBe(503);
     expect(posts).toHaveLength(0);
     expect(await db.select().from(contacts).where(eq(contacts.userId,owner))).toHaveLength(0);
+  });
+  it("refuses shared credential, non-private transport and unattested group-copy policy before code POST",async()=>{
+    vi.stubEnv("CST_WA_OWNER_PRIVATE_TOKEN","fixture-only");
+    expect((await start()).status).toBe(503);expect(posts).toHaveLength(0);expect(getCapabilityCount).toBe(0);
+    vi.stubEnv("CST_WA_OWNER_PRIVATE_TOKEN","fixture-private-only");
+    vi.stubEnv("CST_WA_OWNER_PRIVATE_URL","https://wa.example.test/v1/messages");
+    expect((await start()).status).toBe(503);expect(posts).toHaveLength(0);
+    vi.stubEnv("CST_WA_OWNER_PRIVATE_URL","https://wa.example.test");
+    validCapability=false;
+    expect((await start()).status).toBe(503);expect(posts).toHaveLength(0);expect(getCapabilityCount).toBe(1);
+    const [row]=await db.select().from(contacts).where(eq(contacts.userId,owner));
+    expect(row.challengeDigest).toBeNull();expect(row.verifiedPhone).toBeNull();
   });
   it("creates only one challenge, keeps code out of API, verifies only same Owner once, leaves login intact",async()=>{
     const results=await Promise.all([start(),start(),start()]);
