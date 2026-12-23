@@ -541,10 +541,37 @@ router.get("/tenant-pos/tenants/:tenantId/payments", async (req, res) => {
   }
 });
 
+// Tenant options use the same linked-site scope as payment history, without pagination.
+router.get("/tenant-pos/payments-history/tenants", async (req, res) => {
+  try {
+    const linkedSiteId = sql<number>`coalesce(${tenantInvoicesTable.siteId}, ${tenantsTable.siteId}, ${tenantPaymentsTable.siteId})`;
+    const rows = await db.selectDistinct({
+      id: tenantsTable.id,
+      businessName: tenantsTable.businessName,
+      boothNumber: tenantsTable.boothNumber,
+    })
+      .from(tenantPaymentsTable)
+      .innerJoin(tenantsTable, eq(tenantPaymentsTable.tenantId, tenantsTable.id))
+      .leftJoin(tenantInvoicesTable, eq(tenantPaymentsTable.invoiceId, tenantInvoicesTable.id))
+      .where(req.siteId > 0 ? eq(linkedSiteId, req.siteId) : undefined)
+      .orderBy(tenantsTable.businessName, tenantsTable.id);
+    res.json(rows);
+  } catch (err) {
+    req.log.error(err, "Failed to get payment history tenants");
+    res.status(500).json({ error: "Gagal mengambil daftar tenant riwayat pembayaran" });
+  }
+});
+
 // ─── GET /api/tenant-pos/payments-history ────────────────────────────────────
 router.get("/tenant-pos/payments-history", async (req, res) => {
   try {
     const search = (req.query.search as string | undefined)?.trim() ?? "";
+    const rawTenantId = req.query.tenantId;
+    const tenantId = typeof rawTenantId === "string" && /^\d+$/.test(rawTenantId) ? Number(rawTenantId) : NaN;
+    if (rawTenantId !== undefined && (!Number.isSafeInteger(tenantId) || tenantId <= 0 || tenantId > 2147483647)) {
+      res.status(400).json({ error: "Tenant tidak valid" });
+      return;
+    }
     const method = (req.query.method as string | undefined) ?? "";
     const statusFilter = (req.query.status as string | undefined) ?? "";
     const sourceFilter = (req.query.source as string | undefined) ?? "";
@@ -557,6 +584,7 @@ router.get("/tenant-pos/payments-history", async (req, res) => {
 
     const conditions = [];
     if (req.siteId > 0) conditions.push(eq(linkedSiteId, req.siteId));
+    if (rawTenantId !== undefined) conditions.push(eq(tenantPaymentsTable.tenantId, tenantId));
     if (method) conditions.push(eq(tenantPaymentsTable.paymentMethod, method));
     if (sourceFilter) conditions.push(eq(tenantPaymentsTable.sourceType, sourceFilter));
     if (fromDate) conditions.push(gte(tenantPaymentsTable.paidAt, new Date(fromDate)));
