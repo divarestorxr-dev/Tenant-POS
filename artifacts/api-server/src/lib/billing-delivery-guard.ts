@@ -36,17 +36,27 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
   )).orderBy(desc(waLogsTable.id)).limit(1);
   const receipts = [];
   const ids = new Set<string>();
+  const candidates: Array<{row: typeof rows[number]; id: string}> = [];
   for (const row of same) {
     if (!billingTypes.includes(row.messageType)) continue;
     const id = gatewayId(row.errorMessage);
     if (!id || ids.has(id)) continue;
     ids.add(id);
-    const status = ["delivered", "read"].includes(row.status) ? row.status : await getTenantPosMessageStatus(id);
-    receipts.push({ id, status, createdAt: row.createdAt });
-    if (["sent","delivered","read","failed"].includes(status) && row.messageType === "billing_delivery_guard" && !(row.status === "read" || (row.status === "delivered" && status !== "read"))) {
-      await db.update(waLogsTable).set({status}).where(and(eq(waLogsTable.id,row.id),eq(waLogsTable.status,row.status)));
-    }
-    if (ids.size >= 12) break;
+    candidates.push({row,id});
+    if (ids.size >= 48) break;
+  }
+  // Bounded parallel reads; do not serially wait on dozens of receipt lookups.
+  // An ambiguous recent receipt prevents a new suspicion rather than provoking a probe.
+  for (let offset = 0; offset < candidates.length; offset += 4) {
+    const batch = await Promise.all(candidates.slice(offset,offset+4).map(async ({row,id}) => {
+      const status = ["delivered", "read"].includes(row.status) ? row.status : await getTenantPosMessageStatus(id);
+      if (["sent","delivered","read","failed"].includes(status) && row.messageType === "billing_delivery_guard" && !(row.status === "read" || (row.status === "delivered" && status !== "read"))) {
+        await db.update(waLogsTable).set({status}).where(and(eq(waLogsTable.id,row.id),eq(waLogsTable.status,row.status)));
+      }
+      return {id,status,createdAt:row.createdAt};
+    }));
+    receipts.push(...batch);
+    if (batch.some(r => r.status === "delivered" || r.status === "read") || (!hold && batch.some(r => r.status !== "sent"))) break;
   }
   const origin = hold && receipts.find(r => "episode:" + r.id === hold.errorMessage);
   const recovered = hold && receipts.some(r => (r.status === "delivered" || r.status === "read") && r.createdAt >= (origin?.createdAt ?? hold.createdAt));
@@ -76,6 +86,10 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
     const owners = await db.select({ phone: usersTable.phoneNumber }).from(usersTable)
       .where(and(eq(usersTable.role,"owner"), eq(usersTable.status,"active"), sql`${usersTable.phoneVerifiedAt} IS NOT NULL`));
     const destinations = new Set(owners.map(o => o.phone ? normalizeWhatsappDestination(o.phone) : "").filter(p => p !== phone && /^62\d{8,15}$/.test(p)));
+    // Existing approved admin group is the fallback when no Owner phone is verified.
+    // Do not guess a number or use unverified account contact details.
+    const configuredGroup = process.env.ADMIN_WA_GROUP?.trim() ?? "";
+    if (destinations.size === 0 && /^[0-9]+(?:-[0-9]+)?@g\.us$/.test(configuredGroup)) destinations.add(configuredGroup);
     for (const ownerPhone of destinations) {
       const marker = key("owner|" + scope.tenantId + "|" + phone + "|" + episode + "|" + ownerPhone);
       const claim = await db.transaction(async tx => {

@@ -27,11 +27,12 @@ async function history(status = "sent") {
 }
 beforeEach(async () => {
   await clean();
+  vi.unstubAllEnvs();
   mocks.statuses.clear(); mocks.send.mockReset();
   mocks.send.mockResolvedValue({ok:true,queued:true,messageId:id(99)});
   await db.insert(usersTable).values({id:"billing-guard-qa-owner",name:"QA owner",role:"owner",status:"active",phoneNumber:owner,phoneVerifiedAt:new Date()});
 });
-afterAll(clean);
+afterAll(async()=>{vi.unstubAllEnvs();await clean();});
 describe("receipt-aware billing integration (isolated DB, mocked gateway)", () => {
   it("holds billing, claims one owner alert, and deduplicates repeated runs", async()=>{
     await history();
@@ -43,6 +44,15 @@ describe("receipt-aware billing integration (isolated DB, mocked gateway)", () =
     expect(calls.filter(c=>c[0]===owner)).toHaveLength(1);
     const holds=await db.select().from(waLogsTable).where(and(eq(waLogsTable.tenantId,tenant),eq(waLogsTable.messageType,"billing_delivery_hold")));
     expect(holds).toHaveLength(1);
+  });
+  it("falls back to configured admin group if no verified Owner phone exists",async()=>{
+    await history();
+    await db.update(usersTable).set({phoneVerifiedAt:null}).where(eq(usersTable.id,"billing-guard-qa-owner"));
+    vi.stubEnv("ADMIN_WA_GROUP","123456789-987654321@g.us");
+    await sendGuardedBilling(params,"QA","reminder");
+    await sendGuardedBilling(params,"QA","reminder");
+    expect(mocks.send.mock.calls.filter(c=>c[0]==="123456789-987654321@g.us")).toHaveLength(1);
+    expect(mocks.send.mock.calls.filter(c=>c[0]===owner || c[0]===phone)).toHaveLength(0);
   });
   it("does not suppress an unrelated site or changed number",async()=>{
     await history();
