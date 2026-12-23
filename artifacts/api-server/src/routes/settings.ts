@@ -8,7 +8,10 @@ import { getSiteCompanyName, clearCompanyNameCache } from "../lib/whatsapp";
 import { logAudit } from "../lib/audit";
 import { isAllowedPublicStorageUrl } from "../lib/supabase-storage";
 
+import ownerNotificationContactRouter from "./owner-notification-contact";
+
 const router: IRouter = Router();
+router.use(ownerNotificationContactRouter);
 
 const SETTINGS_KEY = "mall_config";
 

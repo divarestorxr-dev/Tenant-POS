@@ -3958,3 +3958,33 @@ CREATE INDEX IF NOT EXISTS idx_consolidated_invoices_site_status
   `.trim(),
 });
 
+
+MIGRATIONS.push({
+  name: "0094_owner_notification_contacts",
+  sql: `
+CREATE TABLE IF NOT EXISTS owner_notification_contacts (
+  user_id text PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  verified_phone text,
+  verified_at timestamptz,
+  pending_phone text,
+  challenge_id text,
+  challenge_digest text,
+  expires_at timestamptz,
+  delivery_state text,
+  attempts integer NOT NULL DEFAULT 0,
+  last_requested_at timestamptz,
+  window_start timestamptz,
+  request_count integer NOT NULL DEFAULT 0
+);
+-- Private server-side table. No public/PostgREST access or automatic verification.
+ALTER TABLE owner_notification_contacts ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON owner_notification_contacts FROM PUBLIC;
+DO $$ DECLARE role_name text; BEGIN
+  FOREACH role_name IN ARRAY ARRAY['anon','authenticated','service_role'] LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
+      EXECUTE format('REVOKE ALL ON owner_notification_contacts FROM %I', role_name);
+    END IF;
+  END LOOP;
+END $$;
+  `.trim(),
+});
