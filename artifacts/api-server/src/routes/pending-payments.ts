@@ -19,7 +19,7 @@ import { postTenantPaymentAccountingEntry } from "../lib/accounting-entry";
 import { logger } from "../lib/logger";
 import { privateReceiptEligible, renderPrivateReceiptPdf } from "../lib/private-receipt-delivery";
 import { getTenantPosMessageStatus, isTenantPosWaOnline, normalizeWhatsappDestination, sendGatewayPrivateReceiptPdf } from "../lib/whatsapp-gateway-client";
-import { stagePrivateReceiptPdf } from "../lib/supabase-storage";
+import { assertPrivateReceiptStorageReady, stagePrivateReceiptPdf } from "../lib/supabase-storage";
 import { isLikelyYearAmount } from "../lib/ocr-service";
 import {
   downloadFromStorage,
@@ -500,6 +500,11 @@ router.post("/pending-payments/:id/private-receipt", requireAnyRole("owner"), as
       // No automatic retry after claim. Crash/unknown result needs explicit
       // Gateway readback using the stable payment/receipt idempotency identity.
       if (!await isTenantPosWaOnline()) throw Object.assign(new Error("PRIVATE_RECEIPT_GATEWAY_OFFLINE"),{status:503});
+      try {
+        await assertPrivateReceiptStorageReady(`receipts/${siteId}/${receipt.receiptNumber}.pdf`);
+      } catch {
+        throw Object.assign(new Error("PRIVATE_RECEIPT_STORAGE_NOT_READY"),{status:503});
+      }
       const [claimed] = await tx.update(tenantReceiptsTable)
         .set({waStatus:"pending",waError:"PRIVATE_RECEIPT_CLAIMED"})
         .where(and(eq(tenantReceiptsTable.id,receipt.id),eq(tenantReceiptsTable.waStatus,"skipped"),isNull(tenantReceiptsTable.waError)))
