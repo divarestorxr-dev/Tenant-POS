@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+vi.mock("../lib/logger", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 import {
   getCstWaGatewayStatus,
   isTenantPosWaOnline,
@@ -6,6 +7,7 @@ import {
   isCstWaGatewayConfigured,
   normalizeWhatsappDestination,
   sendGatewayGroupText,
+  sendGatewayPrivateReceiptPdf,
   sendGatewayText,
   verifyCstWaInboundEvent,
 } from "../lib/whatsapp-gateway-client";
@@ -61,6 +63,33 @@ describe("CST WA Gateway client", () => {
     expect(mock.mock.calls[0][0]).toContain("/v1/messages/f13d3834-2222-4444-8888-bfef91969e10");
     mock.mockResolvedValueOnce(new Response(JSON.stringify({status:"failed"}),{status:200}));
     expect(await getTenantPosMessageStatus("f13d3834-2222-4444-8888-bfef91969e10")).toBe("failed");
+  });
+
+  it("uses only the private PDF route and stable payment/receipt identity", async () => {
+    const mock = vi.fn().mockResolvedValue(new Response(JSON.stringify({status:"queued",messageId:"qa-private-pdf"}),{status:202}));
+    vi.stubGlobal("fetch",mock);
+    const result = await sendGatewayPrivateReceiptPdf("08123456789","https://private.example.test/receipt?token=fixture","QA-RECEIPT-1",1);
+    expect(result).toMatchObject({ok:true,queued:true,messageId:"qa-private-pdf"});
+    expect(mock).toHaveBeenCalledTimes(1);
+    const [url,init] = mock.mock.calls[0] as [string,RequestInit];
+    expect(url).toBe("https://wa.example.test/v1/messages/private-document");
+    expect(init.headers).toMatchObject({"Idempotency-Key":"tenant-receipt:1:QA-RECEIPT-1"});
+    expect(JSON.parse(String(init.body))).toMatchObject({to:"628123456789",type:"document",mimetype:"application/pdf",fileName:"QA-RECEIPT-1.pdf"});
+  });
+  it("fails closed on older gateway without retry to regular route", async () => {
+    const mock = vi.fn().mockResolvedValue(new Response(JSON.stringify({error:"NOT_FOUND"}),{status:404}));
+    vi.stubGlobal("fetch",mock);
+    expect((await sendGatewayPrivateReceiptPdf("08123456789","https://private.example.test/receipt","QA-RECEIPT-1",1)).ok).toBe(false);
+    expect(mock).toHaveBeenCalledTimes(1);
+    expect(mock.mock.calls[0][0]).toContain("/v1/messages/private-document");
+  });
+  it("rejects group, malformed payment identity and non-HTTPS media before network I/O", async () => {
+    const mock = vi.fn();
+    vi.stubGlobal("fetch",mock);
+    expect((await sendGatewayPrivateReceiptPdf("12036341119221335@g.us","https://private.example.test/receipt","QA-RECEIPT-1",1)).ok).toBe(false);
+    expect((await sendGatewayPrivateReceiptPdf("08123456789","http://private.example.test/receipt","QA-RECEIPT-1",1)).ok).toBe(false);
+    expect((await sendGatewayPrivateReceiptPdf("08123456789","https://private.example.test/receipt","QA-RECEIPT-1",0)).ok).toBe(false);
+    expect(mock).not.toHaveBeenCalled();
   });
 
   it("normalizes Indonesian phone numbers and preserves group JID", () => {
