@@ -1194,7 +1194,8 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
           ? new Date(dueDateStr).toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" })
           : "-";
 
-        await sendInvoiceNotification({
+        const billingResult = await sendInvoiceNotification({
+          billingScope: { tenantId: invoice.tenantId, siteId: invoice.siteId, invoiceId: invoice.id },
           ownerName: (withTenant?.ownerName as string | null | undefined) ?? "Tenant",
           businessName: (withTenant?.tenantName as string | null | undefined) ?? "",
           invoiceNumber: (withTenant?.invoiceNumber as string | undefined) ?? invoice.invoiceNumber,
@@ -1205,7 +1206,7 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
           paymentLink: paymentLink && paymentLink.endsWith("/") ? undefined : paymentLink,
           companyName,
         });
-        void notifyAdminGroup({
+        if (billingResult.ok && !billingResult.skipped) void notifyAdminGroup({
           eventType: "invoice_sent",
           businessName: (withTenant?.tenantName as string | null | undefined) ?? "",
           ownerName: (withTenant?.ownerName as string | null | undefined) ?? "Tenant",

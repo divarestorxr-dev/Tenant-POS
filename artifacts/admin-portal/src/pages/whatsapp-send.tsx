@@ -81,7 +81,7 @@ interface WaLog {
   id: number;
   phone: string;
   messageType: string;
-  status: "sent" | "failed" | "skipped";
+  status: string;
   errorMessage: string | null;
   sentBy: string | null;
   createdAt: string;
@@ -93,6 +93,9 @@ interface WaGroup {
 }
 
 const MESSAGE_TYPE_LABELS: Record<string, string> = {
+  billing_delivery_guard: "Receipt WA Penagihan",
+  billing_delivery_hold: "Jeda Penagihan WA",
+  billing_owner_alert: "Peringatan Owner",
   invoice: "Notifikasi Invoice",
   overdue_reminder: "Pengingat Overdue",
   due_reminder: "Pengingat Jatuh Tempo",
@@ -103,7 +106,12 @@ const MESSAGE_TYPE_LABELS: Record<string, string> = {
 };
 
 function StatusBadge({ status }: { status: WaLog["status"] }) {
-  if (status === "sent") return <Badge className="bg-green-100 text-green-700 border-green-200 text-[10px]"><CheckCircle2 className="h-2.5 w-2.5 mr-1" />Terkirim</Badge>;
+  if (status === "recovered") return <Badge className="bg-green-100 text-green-700 border-green-200 text-[10px]">Penerimaan pulih</Badge>;
+  if (status === "claimed" || status === "uncertain") return <Badge className="bg-orange-100 text-orange-800 border-orange-200 text-[10px]">Status pengiriman belum pasti</Badge>;
+  if (status === "suspected") return <Badge className="bg-orange-100 text-orange-800 border-orange-200 text-[10px]">Indikasi belum diterima · review Owner</Badge>;
+  if (status === "delivered" || status === "read") return <Badge className="bg-green-100 text-green-700 border-green-200 text-[10px]">{status === "read" ? "Dibaca" : "Diterima"}</Badge>;
+  if (status === "queued" || status === "accepted") return <Badge className="bg-blue-100 text-blue-700 border-blue-200 text-[10px]">Diajukan ke gateway</Badge>;
+  if (status === "sent") return <Badge className="bg-green-100 text-green-700 border-green-200 text-[10px]"><CheckCircle2 className="h-2.5 w-2.5 mr-1" />Dikirim · belum terkonfirmasi diterima</Badge>;
   if (status === "failed") return <Badge className="bg-red-100 text-red-700 border-red-200 text-[10px]"><XCircle className="h-2.5 w-2.5 mr-1" />Gagal</Badge>;
   return <Badge className="bg-gray-100 text-gray-500 border-gray-200 text-[10px]"><Clock className="h-2.5 w-2.5 mr-1" />Dilewati</Badge>;
 }
@@ -799,7 +807,7 @@ export default function WhatsAppSend() {
                       </span>
                       <span className="text-xs text-muted-foreground">→ {log.phone}</span>
                     </div>
-                    {log.errorMessage && (
+                    {log.errorMessage && !log.messageType.startsWith("billing_") && (
                       <p className="text-xs text-red-500 mt-0.5 truncate">{log.errorMessage}</p>
                     )}
                     <p className="text-[10px] text-muted-foreground mt-0.5">
