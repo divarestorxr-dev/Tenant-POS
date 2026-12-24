@@ -118,7 +118,7 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
         errorMessage: alertId ? marker + "|gateway:" + alertId : marker,
       }).where(eq(waLogsTable.id,claim.id));
     }
-    return { ok: true, skipped: true, error: "Indikasi WA belum diterima; penagihan dijeda untuk review Owner" };
+    return { ok: true, skipped: true, error: "Belum ada bukti penerimaan WA; status pemblokiran belum terkonfirmasi. Penagihan dijeda untuk review Owner" };
   }
   // Keep the existing key exactly stable across rollout (including site behavior).
   // Different invoice numbers or billing kinds are distinct business messages.
@@ -158,7 +158,7 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
       eq(waLogsTable.tenantId,scope.tenantId),scope.siteId == null ? undefined : eq(waLogsTable.siteId,scope.siteId),
       eq(waLogsTable.phone,phone),eq(waLogsTable.messageType,"billing_delivery_hold"),eq(waLogsTable.status,"suspected"),
     )).limit(1);
-    if (held.length) return {reason:"Indikasi WA belum diterima; penagihan dijeda untuk review Owner"} as const;
+    if (held.length) return {reason:"Belum ada bukti penerimaan WA; status pemblokiran belum terkonfirmasi. Penagihan dijeda untuk review Owner"} as const;
     const duplicate = await tx.select({id:waLogsTable.id}).from(waLogsTable).where(and(
       eq(waLogsTable.tenantId,scope.tenantId),eq(waLogsTable.messageType,"billing_send_claim"),sameDay,
     )).limit(1);
