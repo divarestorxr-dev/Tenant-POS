@@ -67,9 +67,9 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
   const episodeRecovered = hold && receipts.some(r => (r.status === "delivered" || r.status === "read") && "episode:" + r.id === hold.errorMessage);
   const activeHold = hold && !recovered && !episodeRecovered;
   if (hold && !activeHold) await db.update(waLogsTable).set({status:"recovered"}).where(and(eq(waLogsTable.id,hold.id), eq(waLogsTable.status,"suspected")));
-  const suspected = detectUndeliveredBilling(receipts);
-  if (activeHold || suspected) {
-    const episode = activeHold ? (hold.errorMessage ?? "").replace(/^episode:/, "") : suspected!.episode;
+  const undeliveredEvidence = detectUndeliveredBilling(receipts);
+  if (activeHold || undeliveredEvidence) {
+    const episode = activeHold ? (hold.errorMessage ?? "").replace(/^episode:/, "") : undeliveredEvidence!.episode;
     if (!activeHold) {
       // Serialise only the durable alert claim, never hold a transaction across a gateway call.
       await db.transaction(async tx => {
@@ -118,7 +118,7 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
         errorMessage: alertId ? marker + "|gateway:" + alertId : marker,
       }).where(eq(waLogsTable.id,claim.id));
     }
-    return { ok: true, skipped: true, error: "Indikasi WA belum diterima; penagihan dijeda untuk review Owner" };
+    return { ok: true, skipped: true, error: "Belum ada bukti penerimaan WA; status pemblokiran belum terkonfirmasi. Penagihan dijeda untuk review Owner" };
   }
   // Keep the existing key exactly stable across rollout (including site behavior).
   // Different invoice numbers or billing kinds are distinct business messages.
@@ -158,7 +158,7 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
       eq(waLogsTable.tenantId,scope.tenantId),scope.siteId == null ? undefined : eq(waLogsTable.siteId,scope.siteId),
       eq(waLogsTable.phone,phone),eq(waLogsTable.messageType,"billing_delivery_hold"),eq(waLogsTable.status,"suspected"),
     )).limit(1);
-    if (held.length) return {reason:"Indikasi WA belum diterima; penagihan dijeda untuk review Owner"} as const;
+    if (held.length) return {reason:"Belum ada bukti penerimaan WA; status pemblokiran belum terkonfirmasi. Penagihan dijeda untuk review Owner"} as const;
     const duplicate = await tx.select({id:waLogsTable.id}).from(waLogsTable).where(and(
       eq(waLogsTable.tenantId,scope.tenantId),eq(waLogsTable.messageType,"billing_send_claim"),sameDay,
     )).limit(1);
