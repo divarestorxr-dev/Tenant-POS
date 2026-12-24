@@ -18,6 +18,7 @@ import { logAudit } from "../lib/audit";
 import { sseBroker } from "../lib/sse-broker";
 import { writePaymentEvent, normalizePaymentMethod } from "../lib/payment-events";
 import { generateReceiptHtml, saveReceiptFile } from "../lib/pos-receipt";
+import { reverseInvoiceJournal } from "../lib/reverse-invoice-journal";
 import { postPosPaymentJournal } from "../lib/pos-journal";
 import { sendPosPaymentSuccess, getSiteCompanyName, sendAdminPosPaymentAlert, notifyAdminGroup, getAdminNotifyPhones } from "../lib/whatsapp";
 import { recordPayment, LedgerError } from "../lib/payment-ledger";
@@ -181,7 +182,15 @@ router.get("/tenant-pos/floor-plan", async (req, res) => {
         bookingStatus: tenantBookingsTable.bookingStatus,
         dueDate: tenantBookingsTable.dueDate,
         periodLabel: tenantBookingsTable.periodLabel,
-        unitStatus: mallUnitsTable.status,
+        // Do not infer occupancy from blank, unmatched or ambiguous booth codes.
+        // The same code in a different site is not a match.
+        unitStatus: sql<string | null>`(
+          SELECT CASE WHEN count(*) = 1 THEN min(${mallUnitsTable.status}) ELSE NULL END
+          FROM ${mallUnitsTable}
+          WHERE ${mallUnitsTable.siteId} = ${tenantsTable.siteId}
+            AND ${mallUnitsTable.unitCode} = ${tenantsTable.boothNumber}
+            AND nullif(btrim(${tenantsTable.boothNumber}), '') IS NOT NULL
+        )`,
       })
       .from(tenantsTable)
       .leftJoin(
@@ -189,13 +198,6 @@ router.get("/tenant-pos/floor-plan", async (req, res) => {
         and(
           eq(tenantBookingsTable.tenantId, tenantsTable.id),
           sql`${tenantBookingsTable.bookingStatus} IN ('aktif', 'active')`
-        )
-      )
-      .leftJoin(
-        mallUnitsTable,
-        and(
-          eq(mallUnitsTable.unitCode, tenantsTable.boothNumber),
-          siteId > 0 ? eq(mallUnitsTable.siteId, siteId) : undefined
         )
       )
       .where(tenantSiteFilter)
@@ -329,7 +331,7 @@ router.get("/tenant-pos/floor-plan", async (req, res) => {
       }])
     );
 
-    const result = rows.map((row: typeof rows[number], idx: number) => {
+    const result = rows.map((row: typeof rows[number]) => {
       // Status POS mengutamakan invoice yang sudah memasuki periodenya.
       // Invoice future tidak membuat tenant menjadi utang/belum bayar.
       const openStat = invoiceCountMap.get(row.tenantId);
@@ -353,7 +355,7 @@ router.get("/tenant-pos/floor-plan", async (req, res) => {
       }
 
       return {
-        id: `${row.areaName.replace(/\s+/g, "-").toUpperCase()}-${String(idx + 1).padStart(2, "0")}`,
+        id: `tenant-${row.tenantId}-booking-${row.bookingId ?? "none"}`,
         tenantId: row.tenantId,
         bookingId: row.bookingId ?? null,
         businessName: row.businessName,
@@ -361,7 +363,7 @@ router.get("/tenant-pos/floor-plan", async (req, res) => {
         email: row.email ?? null,
         phone: row.phone ?? null,
         category: row.category ?? null,
-        boothNumber: row.boothNumber ?? `T-${String(idx + 1).padStart(3, "0")}`,
+        boothNumber: row.boothNumber?.trim() ? row.boothNumber : "",
         areaName: row.areaName,
         startDate: row.startDate ?? null,
         endDate: row.endDate ?? null,
@@ -530,7 +532,7 @@ router.get("/tenant-pos/tenants/:tenantId/payments", async (req, res) => {
         refundAmount: Number(p.refundAmount ?? 0),
         refundReason: p.refundReason,
         refundStatus: p.refundStatus,
-        isManual: p.bookingId === null,
+        isManual: p.bookingId === null && p.invoiceId == null,
       }))
     );
   } catch (err) {
@@ -539,10 +541,37 @@ router.get("/tenant-pos/tenants/:tenantId/payments", async (req, res) => {
   }
 });
 
+// Tenant options use the same linked-site scope as payment history, without pagination.
+router.get("/tenant-pos/payments-history/tenants", async (req, res) => {
+  try {
+    const linkedSiteId = sql<number>`coalesce(${tenantInvoicesTable.siteId}, ${tenantsTable.siteId}, ${tenantPaymentsTable.siteId})`;
+    const rows = await db.selectDistinct({
+      id: tenantsTable.id,
+      businessName: tenantsTable.businessName,
+      boothNumber: tenantsTable.boothNumber,
+    })
+      .from(tenantPaymentsTable)
+      .innerJoin(tenantsTable, eq(tenantPaymentsTable.tenantId, tenantsTable.id))
+      .leftJoin(tenantInvoicesTable, eq(tenantPaymentsTable.invoiceId, tenantInvoicesTable.id))
+      .where(req.siteId > 0 ? eq(linkedSiteId, req.siteId) : undefined)
+      .orderBy(tenantsTable.businessName, tenantsTable.id);
+    res.json(rows);
+  } catch (err) {
+    req.log.error(err, "Failed to get payment history tenants");
+    res.status(500).json({ error: "Gagal mengambil daftar tenant riwayat pembayaran" });
+  }
+});
+
 // ─── GET /api/tenant-pos/payments-history ────────────────────────────────────
 router.get("/tenant-pos/payments-history", async (req, res) => {
   try {
     const search = (req.query.search as string | undefined)?.trim() ?? "";
+    const rawTenantId = req.query.tenantId;
+    const tenantId = typeof rawTenantId === "string" && /^\d+$/.test(rawTenantId) ? Number(rawTenantId) : NaN;
+    if (rawTenantId !== undefined && (!Number.isSafeInteger(tenantId) || tenantId <= 0 || tenantId > 2147483647)) {
+      res.status(400).json({ error: "Tenant tidak valid" });
+      return;
+    }
     const method = (req.query.method as string | undefined) ?? "";
     const statusFilter = (req.query.status as string | undefined) ?? "";
     const sourceFilter = (req.query.source as string | undefined) ?? "";
@@ -555,6 +584,7 @@ router.get("/tenant-pos/payments-history", async (req, res) => {
 
     const conditions = [];
     if (req.siteId > 0) conditions.push(eq(linkedSiteId, req.siteId));
+    if (rawTenantId !== undefined) conditions.push(eq(tenantPaymentsTable.tenantId, tenantId));
     if (method) conditions.push(eq(tenantPaymentsTable.paymentMethod, method));
     if (sourceFilter) conditions.push(eq(tenantPaymentsTable.sourceType, sourceFilter));
     if (fromDate) conditions.push(gte(tenantPaymentsTable.paidAt, new Date(fromDate)));
@@ -1620,7 +1650,7 @@ router.post("/tenant-pos/payments/:id/void", paymentRateLimiter, async (req, res
         .where(eq(tenantPaymentsTable.id, paymentId))
         .for("update");
 
-      if (!payment) throw Object.assign(new Error("Data pembayaran tidak ditemukan"), { status: 404 });
+      if (!payment || (req.siteId > 0 && payment.siteId !== req.siteId)) throw Object.assign(new Error("Data pembayaran tidak ditemukan"), { status: 404 });
       if (payment.isVoided) throw Object.assign(new Error("Pembayaran ini sudah di-void"), { status: 409 });
 
       const duplicateOfPaymentId = parsed.data.duplicateOfPaymentId ?? null;
@@ -1648,6 +1678,10 @@ router.post("/tenant-pos/payments/:id/void", paymentRateLimiter, async (req, res
           throw Object.assign(new Error("Pembayaran asli harus berasal dari tenant yang sama"), { status: 400 });
         }
       }
+
+      const reversalEntryId = payment.invoiceId
+        ? await reverseInvoiceJournal(tx, payment)
+        : null;
 
       await tx
         .update(tenantPaymentsTable)
@@ -1720,7 +1754,7 @@ router.post("/tenant-pos/payments/:id/void", paymentRateLimiter, async (req, res
         }
       }
 
-      return payment;
+      return { ...payment, reversalEntryId };
     });
 
     logAudit(req, {
@@ -1731,6 +1765,7 @@ router.post("/tenant-pos/payments/:id/void", paymentRateLimiter, async (req, res
       afterData: {
         id: result.id,
         isVoided: true,
+        reversalEntryId: result.reversalEntryId,
         voidReason: parsed.data.voidReason,
         duplicateOfPaymentId: parsed.data.duplicateOfPaymentId ?? null,
       },

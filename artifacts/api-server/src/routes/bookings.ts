@@ -11,8 +11,10 @@ import {
 } from "@workspace/db/schema";
 import { eq, and, ne, lt, lte, gte, or, sql } from "drizzle-orm";
 import { requireAnyRole } from "../middlewares/auth";
+import { siteScope, isConcreteSite, newRecordSite, retainsRecordSite, matchingTenantSite } from "../lib/tenant-site-scope";
 import { logAudit } from "../lib/audit";
 import { sseBroker } from "../lib/sse-broker";
+import { getStorageObjectPath, getStoragePrivateUrl } from "../lib/supabase-storage";
 import {
   sendBookingConfirmation,
   sendContractActivated,
@@ -24,6 +26,8 @@ import {
 import { z } from "zod";
 import { createAllInvoicesForBooking, countContractBillingPeriods } from "../lib/auto-invoice";
 import { runInvoiceNotificationCheck } from "../lib/overdue-scheduler";
+
+import { getSiteCompanyMapping, retainsRecordCompany } from "../lib/tenant-company-relation";
 
 const router: IRouter = Router();
 
@@ -48,6 +52,7 @@ function coerceNumericFields(body: Record<string, unknown>): Record<string, unkn
 const bookingSelect = {
   id: tenantBookingsTable.id,
   siteId: tenantBookingsTable.siteId,
+  companyId: tenantBookingsTable.companyId,
   tenantId: tenantBookingsTable.tenantId,
   tenantName: tenantsTable.businessName,
   boothNumber: tenantsTable.boothNumber,
@@ -92,6 +97,16 @@ const bookingSelect = {
   updatedAt: tenantBookingsTable.updatedAt,
 } as const;
 
+function withPrivateContractDocument<T extends { documentUrl?: string | null }>(row: T): T {
+  const documentPath = row.documentUrl
+    ? getStorageObjectPath(row.documentUrl, "contract-docs")
+    : null;
+  return {
+    ...row,
+    documentUrl: documentPath ? getStoragePrivateUrl("contract-docs", documentPath) : row.documentUrl,
+  };
+}
+
 function computeContractStatus(row: {
   contractStatus: string | null;
   startDate: string | null;
@@ -133,11 +148,12 @@ const contractValidationSchema = z.object({
 
 async function syncTenantContractWindow(params: {
   tenantId: number;
+  siteId: number | null;
   startDate: string | null | undefined;
   endDate: string | null | undefined;
   contractStatus: string | null | undefined;
 }): Promise<void> {
-  if (!params.startDate || !params.endDate) return;
+  if (!isConcreteSite(params.siteId) || !params.startDate || !params.endDate) return;
   if (!["active", "expiring_soon"].includes(params.contractStatus ?? "")) return;
 
   await db
@@ -147,17 +163,19 @@ async function syncTenantContractWindow(params: {
       contractEndDate: params.endDate,
       updatedAt: new Date(),
     })
-    .where(eq(tenantsTable.id, params.tenantId));
+    .where(and(eq(tenantsTable.id, params.tenantId), eq(tenantsTable.siteId, params.siteId)));
 }
 
 async function checkUnitOverlap(
   unitCode: string,
   startDate: string,
   endDate: string,
+  siteId: number,
   excludeId?: number,
 ): Promise<boolean> {
   const conditions = [
     eq(tenantBookingsTable.unitCode, unitCode),
+    eq(tenantBookingsTable.siteId, siteId),
     lt(tenantBookingsTable.startDate, endDate),
     gte(tenantBookingsTable.endDate, startDate),
   ];
@@ -243,17 +261,16 @@ router.get("/bookings", async (req, res) => {
     const siteId = req.siteId;
     // Filter by site: siteId=0 berarti "Semua" (ALL mode), tampilkan semua
     // siteId>0 berarti site spesifik — filter ketat, termasuk untuk owner
-    const siteConditions = siteId > 0 ? [eq(tenantBookingsTable.siteId, siteId)] : [];
 
     const rows = await db
       .select(bookingSelect)
       .from(tenantBookingsTable)
-      .leftJoin(tenantsTable, eq(tenantBookingsTable.tenantId, tenantsTable.id))
-      .where(siteConditions.length > 0 ? and(...siteConditions) : undefined)
+      .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
+      .where(siteScope(tenantBookingsTable.siteId, siteId))
       .orderBy(tenantBookingsTable.id);
 
     const enriched = rows.map((r) => ({
-      ...r,
+      ...withPrivateContractDocument(r),
       contractStatus: computeContractStatus(r),
     }));
 
@@ -282,21 +299,40 @@ router.post("/bookings", async (req, res) => {
   }
 
   const autoOrderNumber = `ORD-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-  const data = {
-    ...parsed.data,
-    siteId: req.siteId > 0 ? req.siteId : parsed.data.siteId,
-    orderNumber: parsed.data.orderNumber?.trim() || autoOrderNumber,
-  };
-
-  if (data.unitCode && data.startDate && data.endDate) {
-    const hasOverlap = await checkUnitOverlap(data.unitCode, data.startDate, data.endDate);
-    if (hasOverlap) {
-      res.status(409).json({ error: `Unit ${data.unitCode} sudah dibooking pada periode yang sama` });
+  try {
+    const [tenant] = await db.select({ siteId: tenantsTable.siteId, companyId: tenantsTable.companyId }).from(tenantsTable)
+      .where(and(eq(tenantsTable.id, parsed.data.tenantId), siteScope(tenantsTable.siteId, req.siteId))).limit(1);
+    if (!tenant) { res.status(404).json({ error: "Tenant tidak ditemukan pada lokasi aktif" }); return; }
+    const siteId = newRecordSite(req.siteId, parsed.data.siteId ?? tenant.siteId);
+    if (!matchingTenantSite(tenant.siteId, siteId) || siteId === null) {
+      res.status(400).json({ error: "Lokasi booking harus sama dengan lokasi tenant" });
       return;
     }
-  }
+    const site = await getSiteCompanyMapping(siteId);
+    if (!site || site.companyId == null) {
+      res.status(409).json({ error: "Perusahaan belum ditetapkan pada master lokasi" });
+      return;
+    }
+    if ((parsed.data.companyId != null && parsed.data.companyId !== site.companyId)
+        || (tenant.companyId != null && tenant.companyId !== site.companyId)) {
+      res.status(400).json({ error: "Perusahaan booking tidak sesuai master lokasi" });
+      return;
+    }
+    const data = {
+      ...parsed.data,
+      siteId,
+      companyId: site.companyId,
+      orderNumber: parsed.data.orderNumber?.trim() || autoOrderNumber,
+    };
 
-  try {
+    if (data.unitCode && data.startDate && data.endDate) {
+      const hasOverlap = await checkUnitOverlap(data.unitCode, data.startDate, data.endDate, siteId);
+      if (hasOverlap) {
+        res.status(409).json({ error: "Unit sudah dibooking pada periode yang sama" });
+        return;
+      }
+    }
+
     const [booking] = await db
       .insert(tenantBookingsTable)
       .values(data)
@@ -304,6 +340,7 @@ router.post("/bookings", async (req, res) => {
 
     await syncTenantContractWindow({
       tenantId: booking.tenantId,
+      siteId: booking.siteId,
       startDate: booking.startDate,
       endDate: booking.endDate,
       contractStatus: booking.contractStatus,
@@ -312,7 +349,7 @@ router.post("/bookings", async (req, res) => {
     const [withTenant] = await db
       .select(bookingSelect)
       .from(tenantBookingsTable)
-      .leftJoin(tenantsTable, eq(tenantBookingsTable.tenantId, tenantsTable.id))
+      .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
       .where(eq(tenantBookingsTable.id, booking.id));
 
     logAudit(req, {
@@ -323,7 +360,7 @@ router.post("/bookings", async (req, res) => {
     });
 
     sseBroker.publish("booking_updated", { bookingId: booking.id });
-    res.status(201).json({ ...withTenant, contractStatus: computeContractStatus(withTenant) });
+    res.status(201).json({ ...withPrivateContractDocument(withTenant), contractStatus: computeContractStatus(withTenant) });
 
     // Auto-buat invoice untuk seluruh periode jika kontrak langsung aktif — fire-and-forget
     if (data.contractStatus === "active" && data.startDate && Number(data.rentAmount ?? 0) > 0) {
@@ -364,7 +401,7 @@ router.post("/bookings", async (req, res) => {
       const [tenant] = await db
         .select({ phone: tenantsTable.phone, ownerName: tenantsTable.ownerName })
         .from(tenantsTable)
-        .where(eq(tenantsTable.id, withTenant.tenantId!));
+        .where(and(eq(tenantsTable.id, withTenant.tenantId!), siteScope(tenantsTable.siteId, withTenant.siteId ?? -1)));
 
       const phone = tenant?.phone;
       if (phone) {
@@ -409,25 +446,24 @@ router.post("/bookings", async (req, res) => {
 
 router.get("/bookings/:id", async (req, res) => {
   const id = Number(req.params.id);
-  if (isNaN(id)) {
+  if (!Number.isSafeInteger(id) || id <= 0 || id > 2147483647) {
     res.status(400).json({ error: "ID tidak valid" });
     return;
   }
   try {
-    const idConditions: ReturnType<typeof eq>[] = [eq(tenantBookingsTable.id, id)];
-    if (req.siteId > 0) idConditions.push(eq(tenantBookingsTable.siteId, req.siteId) as any);
+    const condition = and(eq(tenantBookingsTable.id, id), siteScope(tenantBookingsTable.siteId, req.siteId));
 
     const [row] = await db
       .select(bookingSelect)
       .from(tenantBookingsTable)
-      .leftJoin(tenantsTable, eq(tenantBookingsTable.tenantId, tenantsTable.id))
-      .where(and(...idConditions));
+      .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
+      .where(condition);
 
     if (!row) {
       res.status(404).json({ error: "Kontrak tidak ditemukan" });
       return;
     }
-    res.json({ ...row, contractStatus: computeContractStatus(row) });
+    res.json({ ...withPrivateContractDocument(row), contractStatus: computeContractStatus(row) });
   } catch (err) {
     req.log.error(err, "Failed to get booking");
     res.status(500).json({ error: "Gagal mengambil kontrak" });
@@ -436,7 +472,7 @@ router.get("/bookings/:id", async (req, res) => {
 
 router.put("/bookings/:id", async (req, res) => {
   const id = Number(req.params.id);
-  if (isNaN(id)) {
+  if (!Number.isSafeInteger(id) || id <= 0 || id > 2147483647) {
     res.status(400).json({ error: "ID tidak valid" });
     return;
   }
@@ -456,27 +492,42 @@ router.put("/bookings/:id", async (req, res) => {
     return;
   }
 
-  const data = parsed.data;
-
-  if (data.unitCode && data.startDate && data.endDate) {
-    const hasOverlap = await checkUnitOverlap(data.unitCode, data.startDate, data.endDate, id);
-    if (hasOverlap) {
-      res.status(409).json({ error: `Unit ${data.unitCode} sudah dibooking pada periode yang sama` });
-      return;
-    }
-  }
-
   try {
+    const condition = and(eq(tenantBookingsTable.id, id), siteScope(tenantBookingsTable.siteId, req.siteId));
     const [before] = await db
       .select(bookingSelect)
       .from(tenantBookingsTable)
-      .leftJoin(tenantsTable, eq(tenantBookingsTable.tenantId, tenantsTable.id))
-      .where(eq(tenantBookingsTable.id, id));
+      .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
+      .where(condition);
+
+    if (!before) { res.status(404).json({ error: "Kontrak tidak ditemukan" }); return; }
+    if (!isConcreteSite(before.siteId) || !retainsRecordSite(before.siteId, parsed.data.siteId)) {
+      res.status(400).json({ error: "Lokasi booking tidak dapat diubah melalui edit kontrak" });
+      return;
+    }
+    const siteId = before.siteId;
+    const [tenant] = await db.select({ siteId: tenantsTable.siteId }).from(tenantsTable)
+      .where(and(eq(tenantsTable.id, parsed.data.tenantId), eq(tenantsTable.siteId, siteId))).limit(1);
+    if (!tenant) { res.status(404).json({ error: "Tenant tidak ditemukan pada lokasi kontrak" }); return; }
+
+    if (!retainsRecordCompany(before.companyId, parsed.data.companyId)) {
+      res.status(400).json({ error: "Relasi perusahaan booking memerlukan rekonsiliasi terpisah" });
+      return;
+    }
+    const { companyId: _companyId, ...changes } = parsed.data;
+    const data = { ...changes, siteId };
+    if (data.unitCode && data.startDate && data.endDate) {
+      const hasOverlap = await checkUnitOverlap(data.unitCode, data.startDate, data.endDate, siteId, id);
+      if (hasOverlap) {
+        res.status(409).json({ error: "Unit sudah dibooking pada periode yang sama" });
+        return;
+      }
+    }
 
     const [updated] = await db
       .update(tenantBookingsTable)
       .set({ ...data, updatedAt: new Date() })
-      .where(eq(tenantBookingsTable.id, id))
+      .where(and(condition, eq(tenantBookingsTable.siteId, siteId)))
       .returning();
 
     if (!updated) {
@@ -486,6 +537,7 @@ router.put("/bookings/:id", async (req, res) => {
 
     await syncTenantContractWindow({
       tenantId: updated.tenantId,
+      siteId: updated.siteId,
       startDate: updated.startDate,
       endDate: updated.endDate,
       contractStatus: updated.contractStatus,
@@ -494,7 +546,7 @@ router.put("/bookings/:id", async (req, res) => {
     const [withTenant] = await db
       .select(bookingSelect)
       .from(tenantBookingsTable)
-      .leftJoin(tenantsTable, eq(tenantBookingsTable.tenantId, tenantsTable.id))
+      .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
       .where(eq(tenantBookingsTable.id, id));
 
     await logAudit(req, {
@@ -506,7 +558,7 @@ router.put("/bookings/:id", async (req, res) => {
     });
 
     sseBroker.publish("booking_updated", { bookingId: id });
-    res.json({ ...withTenant, contractStatus: computeContractStatus(withTenant) });
+    res.json({ ...withPrivateContractDocument(withTenant), contractStatus: computeContractStatus(withTenant) });
 
     // Notifikasi WA saat status kontrak berubah — fire-and-forget
     const newStatus = computeContractStatus(withTenant);
@@ -516,7 +568,7 @@ router.put("/bookings/:id", async (req, res) => {
       const [tenant] = await db
         .select({ phone: tenantsTable.phone, ownerName: tenantsTable.ownerName })
         .from(tenantsTable)
-        .where(eq(tenantsTable.id, withTenant.tenantId!));
+        .where(and(eq(tenantsTable.id, withTenant.tenantId!), siteScope(tenantsTable.siteId, withTenant.siteId ?? -1)));
       const phone = tenant?.phone;
       if (phone) {
         const sentBy = (req.user as { email?: string } | undefined)?.email ?? null;
@@ -620,7 +672,7 @@ router.put("/bookings/:id", async (req, res) => {
 // ─── POST /api/bookings/:id/terminate ─────────────────────────────────────────
 router.post("/bookings/:id/terminate", requireAnyRole("owner", "admin"), async (req, res) => {
   const id = Number(req.params.id);
-  if (isNaN(id)) {
+  if (!Number.isSafeInteger(id) || id <= 0 || id > 2147483647) {
     res.status(400).json({ error: "ID tidak valid" });
     return;
   }
@@ -628,14 +680,26 @@ router.post("/bookings/:id/terminate", requireAnyRole("owner", "admin"), async (
   const { reason } = req.body as { reason?: string };
 
   try {
+    const condition = and(eq(tenantBookingsTable.id, id), siteScope(tenantBookingsTable.siteId, req.siteId));
     const [before] = await db
       .select(bookingSelect)
       .from(tenantBookingsTable)
-      .leftJoin(tenantsTable, eq(tenantBookingsTable.tenantId, tenantsTable.id))
-      .where(eq(tenantBookingsTable.id, id));
+      .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
+      .where(condition);
 
     if (!before) {
       res.status(404).json({ error: "Kontrak tidak ditemukan" });
+      return;
+    }
+
+    if (!isConcreteSite(before.siteId)) {
+      res.status(409).json({ error: "Lokasi kontrak perlu direkonsiliasi" });
+      return;
+    }
+    const [tenant] = await db.select({ id: tenantsTable.id }).from(tenantsTable)
+      .where(and(eq(tenantsTable.id, before.tenantId), eq(tenantsTable.siteId, before.siteId))).limit(1);
+    if (!tenant) {
+      res.status(409).json({ error: "Lokasi kontrak dan tenant perlu direkonsiliasi" });
       return;
     }
 
@@ -647,8 +711,9 @@ router.post("/bookings/:id/terminate", requireAnyRole("owner", "admin"), async (
         adminNotes: reason ? `[TERMINATE] ${reason}` : "[TERMINATE]",
         updatedAt: new Date(),
       })
-      .where(eq(tenantBookingsTable.id, id))
+      .where(and(condition, eq(tenantBookingsTable.siteId, before.siteId)))
       .returning();
+    if (!updated) { res.status(404).json({ error: "Kontrak tidak ditemukan" }); return; }
 
     logAudit(req, {
       action: "terminate_booking",
@@ -658,14 +723,14 @@ router.post("/bookings/:id/terminate", requireAnyRole("owner", "admin"), async (
       afterData: { ...before, contractStatus: "terminated", reason },
     });
 
-    res.json({ success: true, booking: updated });
+    res.json({ success: true, booking: withPrivateContractDocument(updated) });
 
     // Notifikasi WA terminasi — fire-and-forget
     if (before) {
       const [tenant] = await db
         .select({ phone: tenantsTable.phone, ownerName: tenantsTable.ownerName })
         .from(tenantsTable)
-        .where(eq(tenantsTable.id, before.tenantId!));
+        .where(and(eq(tenantsTable.id, before.tenantId!), siteScope(tenantsTable.siteId, before.siteId ?? -1)));
       const phone = tenant?.phone;
       if (phone) {
         const sentBy = (req.user as { email?: string } | undefined)?.email ?? null;
@@ -739,16 +804,14 @@ router.post("/bookings/:id/terminate", requireAnyRole("owner", "admin"), async (
 // ─── DELETE /api/bookings/:id ─────────────────────────────────────────────────
 router.delete("/bookings/:id", requireAnyRole("owner", "admin"), async (req, res) => {
   const id = Number(req.params.id);
-  if (isNaN(id)) { res.status(400).json({ error: "ID tidak valid" }); return; }
+  if (!Number.isSafeInteger(id) || id <= 0 || id > 2147483647) { res.status(400).json({ error: "ID tidak valid" }); return; }
 
   try {
-    const deleteCondition = req.siteId > 0
-      ? and(eq(tenantBookingsTable.id, id), eq(tenantBookingsTable.siteId, req.siteId))
-      : eq(tenantBookingsTable.id, id);
+    const deleteCondition = and(eq(tenantBookingsTable.id, id), siteScope(tenantBookingsTable.siteId, req.siteId));
     const [existing] = await db
       .select(bookingSelect)
       .from(tenantBookingsTable)
-      .leftJoin(tenantsTable, eq(tenantBookingsTable.tenantId, tenantsTable.id))
+      .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
       .where(deleteCondition);
 
     if (!existing) { res.status(404).json({ error: "Kontrak tidak ditemukan" }); return; }
@@ -772,7 +835,8 @@ router.delete("/bookings/:id", requireAnyRole("owner", "admin"), async (req, res
       return;
     }
 
-    await db.delete(tenantBookingsTable).where(eq(tenantBookingsTable.id, id));
+    const deleted = await db.delete(tenantBookingsTable).where(deleteCondition).returning({ id: tenantBookingsTable.id });
+    if (deleted.length !== 1) { res.status(404).json({ error: "Kontrak tidak ditemukan" }); return; }
 
     logAudit(req, {
       action: "delete_booking",

@@ -113,6 +113,15 @@ async function insertInvoiceSafe(
     const invoiceNumber = await generateInvoiceNumber(siteId);
 
     try {
+      if (values.bookingId) {
+        return await db.transaction(async (tx) => {
+          await lockInvoiceBooking(tx, values.bookingId);
+          await assertLinkedPeriodAvailable(tx, values.bookingId, values.periodStart, values.periodEnd);
+          const [inserted] = await tx.insert(tenantInvoicesTable)
+            .values({ ...values, invoiceNumber }).returning();
+          return inserted;
+        });
+      }
       const [inserted] = await db
         .insert(tenantInvoicesTable)
         .values({ ...values, invoiceNumber })
@@ -134,6 +143,90 @@ async function insertInvoiceSafe(
   }
   throw new Error(`Gagal generate invoice number setelah ${maxRetries + 1} percobaan`);
 }
+
+// Linked invoice periods are explicit calendar dates. Standalone legacy invoices
+// may still omit a period; never infer the whole contract as one billed period.
+function isInvoiceDate(value: string | null | undefined): value is string {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value + "T00:00:00Z");
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function validBookingPeriod(start: string | null | undefined, end: string | null | undefined): boolean {
+  return isInvoiceDate(start) && isInvoiceDate(end) && start <= end;
+}
+
+async function hasActiveBookingInvoiceOverlap(
+  bookingId: number, tenantId: number, siteId: number, start: string, end: string, excludeId?: number,
+): Promise<boolean> {
+  const [conflict] = await db.select({ id: tenantInvoicesTable.id })
+    .from(tenantInvoicesTable)
+    .where(and(
+      eq(tenantInvoicesTable.bookingId, bookingId),
+      eq(tenantInvoicesTable.tenantId, tenantId),
+      siteId > 0 ? eq(tenantInvoicesTable.siteId, siteId) : undefined,
+      notInArray(tenantInvoicesTable.status, ["cancelled"]),
+      lte(tenantInvoicesTable.periodStart, end),
+      gte(tenantInvoicesTable.periodEnd, start),
+      excludeId !== undefined ? sql`${tenantInvoicesTable.id} <> ${excludeId}` : undefined,
+    )).limit(1);
+  return !!conflict;
+}
+
+const BOOKING_PERIOD_REQUIRED = "Pilih tanggal mulai dan selesai periode tagihan yang valid untuk booking.";
+const BOOKING_PERIOD_OVERLAP = "Periode tagihan tumpang tindih dengan invoice booking yang sudah ada. Periksa invoice sebelumnya atau pilih periode lain.";
+
+type InvoiceTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+class InvoiceWriteError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly payload: { error: string; existingInvoiceId?: number; existingInvoiceNumber?: string },
+  ) { super(payload.error); }
+}
+
+// Match the booking row lock used by the automatic generator. Call only
+// inside a transaction and keep the final period check and write together.
+async function lockInvoiceBooking(tx: InvoiceTx, bookingId: number) {
+  const [booking] = await tx.select({ id: tenantBookingsTable.id })
+    .from(tenantBookingsTable).where(eq(tenantBookingsTable.id, bookingId)).for("update");
+  if (!booking) throw new InvoiceWriteError(400, { error: "Booking yang dipilih sudah tidak valid." });
+}
+
+async function assertLinkedPeriodAvailable(
+  tx: InvoiceTx, bookingId: number, start: string | null | undefined,
+  end: string | null | undefined, excludeId?: number,
+) {
+  if (!validBookingPeriod(start, end)) {
+    throw new InvoiceWriteError(400, { error: BOOKING_PERIOD_REQUIRED });
+  }
+  const [conflict] = await tx.select({
+    id: tenantInvoicesTable.id, invoiceNumber: tenantInvoicesTable.invoiceNumber,
+    periodStart: tenantInvoicesTable.periodStart,
+  }).from(tenantInvoicesTable).where(and(
+    eq(tenantInvoicesTable.bookingId, bookingId),
+    or(
+      eq(tenantInvoicesTable.periodStart, start!),
+      and(
+        notInArray(tenantInvoicesTable.status, ["cancelled"]),
+        lte(tenantInvoicesTable.periodStart, end!),
+        gte(tenantInvoicesTable.periodEnd, start!),
+      ),
+    ),
+    excludeId !== undefined ? sql`${tenantInvoicesTable.id} <> ${excludeId}` : undefined,
+  )).limit(1);
+  if (conflict) {
+    const exact = conflict.periodStart === start;
+    throw new InvoiceWriteError(409, {
+      error: exact
+        ? `Invoice ${conflict.invoiceNumber} sudah ada untuk booking dan periode tersebut. Buka invoice yang sudah ada atau pilih periode lain.`
+        : BOOKING_PERIOD_OVERLAP,
+      existingInvoiceId: conflict.id,
+      existingInvoiceNumber: conflict.invoiceNumber,
+    });
+  }
+}
+
 
 const PPN_RATE = 0.11; // 11%
 
@@ -639,6 +732,10 @@ router.post("/tenant-invoices", async (req, res) => {
   }
 
   const data = parsed.data;
+  if (data.bookingId && !validBookingPeriod(data.periodStart, data.periodEnd)) {
+    res.status(400).json({ error: BOOKING_PERIOD_REQUIRED });
+    return;
+  }
   const usePpn = data.usePpn !== false;
   const { subtotal, taxAmount: calcedTax, totalAmount, outstandingAmount } = calcAmounts({ ...data, usePpn });
 
@@ -677,6 +774,12 @@ router.post("/tenant-invoices", async (req, res) => {
         });
         return;
       }
+    }
+
+    if (data.bookingId && data.periodStart && data.periodEnd &&
+        await hasActiveBookingInvoiceOverlap(data.bookingId, data.tenantId, req.siteId, data.periodStart, data.periodEnd)) {
+      res.status(409).json({ error: BOOKING_PERIOD_OVERLAP });
+      return;
     }
 
     const invoice = await insertInvoiceSafe(
@@ -722,6 +825,7 @@ router.post("/tenant-invoices", async (req, res) => {
     });
     res.status(201).json(withTenant);
   } catch (err) {
+    if (err instanceof InvoiceWriteError) { res.status(err.status).json(err.payload); return; }
     req.log.error(err, "Failed to create invoice");
 
     const dbCode =
@@ -765,58 +869,74 @@ router.patch("/tenant-invoices/:id", async (req, res) => {
     return;
   }
 
+  if (parsed.data.status === "cancelled") {
+    res.status(409).json({ error: "Gunakan tindakan Batalkan Invoice agar pembayaran diperiksa dan histori dipertahankan." });
+    return;
+  }
+
   try {
-    const [existing] = await db
-      .select()
-      .from(tenantInvoicesTable)
-      .where(eq(tenantInvoicesTable.id, id));
+    const updated = await db.transaction(async (tx) => {
+      // Invoice first, then booking: matches payment-ledger update ordering.
+      const [existing] = await tx
+        .select()
+        .from(tenantInvoicesTable)
+        .where(eq(tenantInvoicesTable.id, id))
+        .for("update");
 
-    if (!existing) { res.status(404).json({ error: "Invoice tidak ditemukan" }); return; }
-    if (existing.status === "cancelled") {
-      res.status(409).json({ error: "Invoice yang dibatalkan tidak dapat diubah" });
-      return;
-    }
+      if (!existing) throw new InvoiceWriteError(404, { error: "Invoice tidak ditemukan" });
+      if (existing.status === "cancelled") {
+        throw new InvoiceWriteError(409, { error: "Invoice yang dibatalkan tidak dapat diubah" });
+      }
+      if (existing.bookingId) await lockInvoiceBooking(tx, existing.bookingId);
 
-    const merged = { ...existing, ...parsed.data };
-    const mergedUsePpn = parsed.data.usePpn !== undefined ? parsed.data.usePpn : (existing.usePpn ?? true);
-    const { subtotal, taxAmount: calcedTax, totalAmount, outstandingAmount } = calcAmounts({
-      ...merged,
-      paidAmount: existing.paidAmount,
-      usePpn: mergedUsePpn,
-    });
-
-    const status = parsed.data.status ?? resolveStatus(
-      Number(totalAmount),
-      Number(existing.paidAmount),
-      merged.dueDate ?? null,
-    );
-
-    const [updated] = await db
-      .update(tenantInvoicesTable)
-      .set({
-        unitCode: merged.unitCode ?? null,
-        periodStart: merged.periodStart ?? null,
-        periodEnd: merged.periodEnd ?? null,
-        dueDate: merged.dueDate ?? null,
-        rentAmount: String(merged.rentAmount ?? "0"),
-        serviceChargeAmount: String(merged.serviceChargeAmount ?? "0"),
-        electricityChargeAmount: String(merged.electricityChargeAmount ?? "0"),
-        waterChargeAmount: String(merged.waterChargeAmount ?? "0"),
-        otherChargeAmount: String(merged.otherChargeAmount ?? "0"),
-        trashChargeAmount: String(merged.trashChargeAmount ?? "0"),
-        discountAmount: String(merged.discountAmount ?? "0"),
-        penaltyAmount: String(merged.penaltyAmount ?? "0"),
+      const merged = { ...existing, ...parsed.data };
+      // Preserve unrelated edits on historical invoices; a changed billed period
+      // must not create a new overlap or a missing/invalid date range.
+      const periodChanged = merged.periodStart !== existing.periodStart || merged.periodEnd !== existing.periodEnd;
+      if (existing.bookingId && periodChanged) {
+        await assertLinkedPeriodAvailable(tx, existing.bookingId, merged.periodStart, merged.periodEnd, id);
+      }
+      const mergedUsePpn = parsed.data.usePpn !== undefined ? parsed.data.usePpn : (existing.usePpn ?? true);
+      const { subtotal, taxAmount: calcedTax, totalAmount, outstandingAmount } = calcAmounts({
+        ...merged,
+        paidAmount: existing.paidAmount,
         usePpn: mergedUsePpn,
-        taxAmount: calcedTax,
-        subtotal,
-        totalAmount,
-        outstandingAmount,
-        status,
-        notes: merged.notes ?? null,
-        updatedAt: new Date(),
-      })
-      .where(eq(tenantInvoicesTable.id, id))
-      .returning();
+      });
+
+      const status = parsed.data.status ?? resolveStatus(
+        Number(totalAmount),
+        Number(existing.paidAmount),
+        merged.dueDate ?? null,
+      );
+
+      const [row] = await tx
+        .update(tenantInvoicesTable)
+        .set({
+          unitCode: merged.unitCode ?? null,
+          periodStart: merged.periodStart ?? null,
+          periodEnd: merged.periodEnd ?? null,
+          dueDate: merged.dueDate ?? null,
+          rentAmount: String(merged.rentAmount ?? "0"),
+          serviceChargeAmount: String(merged.serviceChargeAmount ?? "0"),
+          electricityChargeAmount: String(merged.electricityChargeAmount ?? "0"),
+          waterChargeAmount: String(merged.waterChargeAmount ?? "0"),
+          otherChargeAmount: String(merged.otherChargeAmount ?? "0"),
+          trashChargeAmount: String(merged.trashChargeAmount ?? "0"),
+          discountAmount: String(merged.discountAmount ?? "0"),
+          penaltyAmount: String(merged.penaltyAmount ?? "0"),
+          usePpn: mergedUsePpn,
+          taxAmount: calcedTax,
+          subtotal,
+          totalAmount,
+          outstandingAmount,
+          status,
+          notes: merged.notes ?? null,
+          updatedAt: new Date(),
+        })
+        .where(eq(tenantInvoicesTable.id, id))
+        .returning();
+      return row;
+    });
 
     const [withTenant] = await db
       .select(invoiceSelect)
@@ -827,6 +947,7 @@ router.patch("/tenant-invoices/:id", async (req, res) => {
     sseBroker.publish("invoice_updated", { invoiceId: id });
     res.json(withTenant);
   } catch (err) {
+    if (err instanceof InvoiceWriteError) { res.status(err.status).json(err.payload); return; }
     req.log.error(err, "Failed to update invoice");
     res.status(500).json({ error: "Gagal memperbarui invoice" });
   }
@@ -841,40 +962,39 @@ router.post("/tenant-invoices/:id/recalculate", async (req, res) => {
   if (isNaN(id)) { res.status(400).json({ error: "ID tidak valid" }); return; }
 
   try {
-    const [inv] = await db
-      .select()
-      .from(tenantInvoicesTable)
-      .where(eq(tenantInvoicesTable.id, id));
+    const updated = await db.transaction(async (tx) => {
+      // Serialize recalculation with cancellation and payment.
+      const [inv] = await tx.select()
+        .from(tenantInvoicesTable)
+        .where(eq(tenantInvoicesTable.id, id))
+        .for("update");
 
-    if (!inv) { res.status(404).json({ error: "Invoice tidak ditemukan" }); return; }
-    if (inv.status === "cancelled") {
-      res.status(409).json({ error: "Invoice yang dibatalkan tidak dapat dihitung ulang" });
-      return;
-    }
+      if (!inv) throw new InvoiceWriteError(404, { error: "Invoice tidak ditemukan" });
+      if (inv.status === "cancelled") {
+        throw new InvoiceWriteError(409, { error: "Invoice yang dibatalkan tidak dapat dihitung ulang" });
+      }
 
-    // Harga sewa sudah TERMASUK PPN (tax-inclusive).
-    // PPN diekstrak dari dalam rentAmount: PPN = rent * 11/111
-    // Iuran sampah, listrik, dll TIDAK kena PPN.
-    // Total = subtotal (PPN sudah di dalam rent, tidak ditambah lagi).
-    const rentNum     = Number(inv.rentAmount ?? 0);
-    const subtotalNum = Number(inv.subtotal);
-    const paidNum     = Number(inv.paidAmount);
-    const taxAmt      = (inv.usePpn !== false) ? Math.round(rentNum * PPN_RATE / (1 + PPN_RATE)) : 0;
-    const totalNum    = subtotalNum;
-    const outstanding = Math.max(totalNum - paidNum, 0);
-    const status      = resolveStatus(totalNum, paidNum, inv.dueDate);
+      // Sewa termasuk PPN; total tetap subtotal, bukan subtotal + PPN.
+      const rentNum = Number(inv.rentAmount ?? 0);
+      const subtotalNum = Number(inv.subtotal);
+      const paidNum = Number(inv.paidAmount);
+      const taxAmt = (inv.usePpn !== false) ? Math.round(rentNum * PPN_RATE / (1 + PPN_RATE)) : 0;
+      const totalNum = subtotalNum;
+      const outstanding = Math.max(totalNum - paidNum, 0);
+      const status = resolveStatus(totalNum, paidNum, inv.dueDate);
 
-    const [updated] = await db
-      .update(tenantInvoicesTable)
-      .set({
-        taxAmount:         String(taxAmt),
-        totalAmount:       String(totalNum),
-        outstandingAmount: String(outstanding),
-        status,
-        updatedAt:         new Date(),
-      })
-      .where(eq(tenantInvoicesTable.id, id))
-      .returning();
+      const [row] = await tx.update(tenantInvoicesTable)
+        .set({
+          taxAmount: String(taxAmt),
+          totalAmount: String(totalNum),
+          outstandingAmount: String(outstanding),
+          status,
+          updatedAt: new Date(),
+        })
+        .where(eq(tenantInvoicesTable.id, id))
+        .returning();
+      return row;
+    });
 
     const [withTenant] = await db
       .select(invoiceSelect)
@@ -892,6 +1012,7 @@ router.post("/tenant-invoices/:id/recalculate", async (req, res) => {
     sseBroker.publish("invoice_updated", { invoiceId: id });
     res.json(withTenant);
   } catch (err) {
+    if (err instanceof InvoiceWriteError) { res.status(err.status).json(err.payload); return; }
     req.log.error(err, "Failed to recalculate invoice");
     res.status(500).json({ error: "Gagal menghitung ulang invoice" });
   }
@@ -922,7 +1043,7 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
       return;
     }
 
-    const billingCycle = booking.billingCycle ?? "monthly";
+    const billingCycle = (booking.billingCycle ?? "monthly").trim().toLowerCase();
     const startDate = booking.startDate ? new Date(booking.startDate) : new Date();
     const now = new Date();
 
@@ -930,7 +1051,7 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
     let periodEnd: Date;
     let dueDate: Date;
 
-    if (billingCycle === "monthly") {
+    if (billingCycle === "monthly" || billingCycle === "bulanan") {
       periodStart = new Date(now.getFullYear(), now.getMonth(), 1);
       periodEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
       dueDate = new Date(now.getFullYear(), now.getMonth() + 1, 5);
@@ -985,6 +1106,11 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
       return;
     }
 
+    if (await hasActiveBookingInvoiceOverlap(bookingId, tenant.id, booking.siteId ?? req.siteId, periodStartStr, periodEndStr)) {
+      res.status(409).json({ error: BOOKING_PERIOD_OVERLAP });
+      return;
+    }
+
     const rent = Number(booking.rentAmount ?? 0);
     const service = Number(booking.serviceChargeAmount ?? 0);
     const elec = Number(booking.electricityChargeAmount ?? 0);
@@ -1020,7 +1146,7 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
         paidAmount: "0",
         outstandingAmount: outstandingStr,
         status: new Date(dueDateStr) < now ? "overdue" : "unpaid",
-        notes: (req.body as Record<string, unknown>).notes as string ?? null,
+        notes: typeof req.body?.notes === "string" ? req.body.notes : null,
       },
       req.siteId > 0 ? req.siteId : undefined,
     );
@@ -1068,7 +1194,8 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
           ? new Date(dueDateStr).toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" })
           : "-";
 
-        await sendInvoiceNotification({
+        const billingResult = await sendInvoiceNotification({
+          billingScope: { tenantId: invoice.tenantId, siteId: invoice.siteId, invoiceId: invoice.id },
           ownerName: (withTenant?.ownerName as string | null | undefined) ?? "Tenant",
           businessName: (withTenant?.tenantName as string | null | undefined) ?? "",
           invoiceNumber: (withTenant?.invoiceNumber as string | undefined) ?? invoice.invoiceNumber,
@@ -1079,7 +1206,7 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
           paymentLink: paymentLink && paymentLink.endsWith("/") ? undefined : paymentLink,
           companyName,
         });
-        void notifyAdminGroup({
+        if (billingResult.ok && !billingResult.skipped) void notifyAdminGroup({
           eventType: "invoice_sent",
           businessName: (withTenant?.tenantName as string | null | undefined) ?? "",
           ownerName: (withTenant?.ownerName as string | null | undefined) ?? "Tenant",
@@ -1093,6 +1220,7 @@ router.post("/tenant-invoices/generate-from-booking/:bookingId", async (req, res
       } catch { /* tidak perlu throw */ }
     })();
   } catch (err) {
+    if (err instanceof InvoiceWriteError) { res.status(err.status).json(err.payload); return; }
     req.log.error({ err, bookingId }, "Gagal membuat invoice dari booking");
     res.status(500).json({ error: "Gagal membuat invoice dari booking" });
   }
@@ -1104,49 +1232,49 @@ router.post("/tenant-invoices/:id/cancel", async (req, res) => {
   if (isNaN(id)) { res.status(400).json({ error: "ID tidak valid" }); return; }
 
   try {
-    const [existing] = await db
-      .select()
-      .from(tenantInvoicesTable)
-      .where(eq(tenantInvoicesTable.id, id));
+    const result = await db.transaction(async (tx) => {
+      // Payment takes this same invoice row lock before inserting a payment.
+      const [existing] = await tx.select()
+        .from(tenantInvoicesTable)
+        .where(eq(tenantInvoicesTable.id, id))
+        .for("update");
 
-    if (!existing) { res.status(404).json({ error: "Invoice tidak ditemukan" }); return; }
-    if (existing.status === "cancelled") {
-      res.json(existing);
-      return;
-    }
-    if (existing.status === "paid") {
-      res.status(409).json({ error: "Invoice yang sudah lunas tidak dapat dibatalkan" });
-      return;
-    }
+      if (!existing) throw new InvoiceWriteError(404, { error: "Invoice tidak ditemukan" });
+      if (existing.status === "cancelled") return { existing, updated: existing, changed: false };
+      if (existing.status === "paid") {
+        throw new InvoiceWriteError(409, { error: "Invoice yang sudah lunas tidak dapat dibatalkan" });
+      }
+      if (existing.bookingId) await lockInvoiceBooking(tx, existing.bookingId);
 
-    const [existingPayment] = await db
-      .select({ id: tenantPaymentsTable.id })
-      .from(tenantPaymentsTable)
-      .where(eq(tenantPaymentsTable.invoiceId, id))
-      .limit(1);
+      const [existingPayment] = await tx.select({ id: tenantPaymentsTable.id })
+        .from(tenantPaymentsTable)
+        .where(eq(tenantPaymentsTable.invoiceId, id))
+        .limit(1);
+      if (Number(existing.paidAmount ?? 0) > 0 || existingPayment) {
+        throw new InvoiceWriteError(409, {
+          error: "Invoice yang sudah memiliki pembayaran tidak dapat dibatalkan. Lakukan koreksi/refund sesuai prosedur pembayaran.",
+        });
+      }
 
-    if (Number(existing.paidAmount ?? 0) > 0 || existingPayment) {
-      res.status(409).json({
-        error: "Invoice yang sudah memiliki pembayaran tidak dapat dibatalkan. Lakukan koreksi/refund sesuai prosedur pembayaran.",
-      });
-      return;
-    }
-
-    const [updated] = await db
-      .update(tenantInvoicesTable)
-      .set({ status: "cancelled", updatedAt: new Date() })
-      .where(eq(tenantInvoicesTable.id, id))
-      .returning();
-
-    logAudit(req, {
-      action: "cancel_invoice",
-      entityType: "invoice",
-      entityId: id,
-      beforeData: existing,
-      afterData: updated,
+      const [updated] = await tx.update(tenantInvoicesTable)
+        .set({ status: "cancelled", updatedAt: new Date() })
+        .where(eq(tenantInvoicesTable.id, id))
+        .returning();
+      return { existing, updated, changed: true };
     });
-    res.json(updated);
+
+    if (result.changed) {
+      logAudit(req, {
+        action: "cancel_invoice",
+        entityType: "invoice",
+        entityId: id,
+        beforeData: result.existing,
+        afterData: result.updated,
+      });
+    }
+    res.json(result.updated);
   } catch (err) {
+    if (err instanceof InvoiceWriteError) { res.status(err.status).json(err.payload); return; }
     req.log.error(err, "Failed to cancel invoice");
     res.status(500).json({ error: "Gagal membatalkan invoice" });
   }

@@ -41,6 +41,7 @@ type JournalResponse = {
   total: number;
   page: number;
   limit: number;
+  movements?: { totalDebit: string; totalCredit: string };
 };
 
 type SourceType = "" | "pos" | "invoice" | "bank";
@@ -63,6 +64,7 @@ const STATUS_COLOR: Record<string, string> = {
   posted: "bg-green-100 text-green-700 border-green-200",
   pending: "bg-yellow-100 text-yellow-700 border-yellow-200",
   reversed: "bg-red-100 text-red-700 border-red-200",
+  archived_test: "bg-slate-100 text-slate-700 border-slate-200",
 };
 
 const SOURCE_TYPE_OPTIONS: { value: SourceType; label: string; color: string }[] = [
@@ -86,6 +88,7 @@ export default function BukuJurnal() {
   const [searchInput, setSearchInput] = useState("");
   const [sourceType, setSourceType] = useState<SourceType>("");
   const [page, setPage] = useState(1);
+  const [historyScope, setHistoryScope] = useState<"active" | "archived_test">("active");
 
   // "Applied" state — only changes when user clicks Cari
   const [appliedFrom, setAppliedFrom] = useState(firstOfMonth);
@@ -97,13 +100,14 @@ export default function BukuJurnal() {
   const LIMIT = 50;
 
   const { data, isLoading, isFetching } = useQuery<JournalResponse>({
-    queryKey: ["journal-entries", appliedFrom, appliedTo, appliedSearch, appliedSource, page],
+    queryKey: ["journal-entries", activeSite?.code, appliedFrom, appliedTo, appliedSearch, appliedSource, historyScope, page],
     queryFn: async () => {
       const params = new URLSearchParams({
         date_from: appliedFrom,
         date_to: appliedTo,
         page: String(page),
         limit: String(LIMIT),
+        history_scope: historyScope,
       });
       if (appliedSearch.trim()) params.set("search", appliedSearch.trim());
       if (appliedSource) params.set("source_type", appliedSource);
@@ -117,8 +121,8 @@ export default function BukuJurnal() {
   const total = data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / LIMIT));
 
-  const totalDebit = entries.reduce((s, e) => s + parseFloat(e.debitAmount || "0"), 0);
-  const totalCredit = entries.reduce((s, e) => s + parseFloat(e.creditAmount || "0"), 0);
+  const totalDebit = Number(data?.movements?.totalDebit ?? 0);
+  const totalCredit = Number(data?.movements?.totalCredit ?? 0);
 
   function handleCari() {
     setPage(1);
@@ -138,6 +142,7 @@ export default function BukuJurnal() {
     setAppliedTo(todayStr);
     setAppliedSearch("");
     setAppliedSource("");
+    setHistoryScope("active");
   }
 
   function handleSourceType(val: SourceType) {
@@ -167,7 +172,7 @@ export default function BukuJurnal() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `buku-jurnal-${appliedFrom}-${appliedTo}.csv`;
+    a.download = `buku-jurnal-${historyScope}-${appliedFrom}-${appliedTo}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   }
@@ -182,7 +187,7 @@ export default function BukuJurnal() {
           Buku Jurnal Akuntansi
         </h1>
         <p className="text-muted-foreground text-sm mt-0.5">
-          Semua entri jurnal debit/kredit yang tercatat di sistem
+          {historyScope === "archived_test" ? "Arsip data pengujian — bukan transaksi keuangan aktif. Nilai adalah header asli yang dipertahankan." : "Entri jurnal debit/kredit, tanpa arsip data pengujian."}
         </p>
         {activeSite && activeSite.code !== "ALL" && activeSite.companyName && (
           <div className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700">
@@ -260,6 +265,12 @@ export default function BukuJurnal() {
             </div>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant={historyScope === "active" ? "default" : "outline"}
+              aria-pressed={historyScope === "active"} onClick={() => { setHistoryScope("active"); setPage(1); }}>Jurnal Aktif</Button>
+            <Button size="sm" variant={historyScope === "archived_test" ? "default" : "outline"}
+              aria-pressed={historyScope === "archived_test"} onClick={() => { setHistoryScope("archived_test"); setPage(1); }}>Arsip Pengujian</Button>
+          </div>
           {/* Baris 2: Filter Jenis Jurnal */}
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs text-muted-foreground font-medium">Jenis:</span>
@@ -391,7 +402,7 @@ export default function BukuJurnal() {
                       </TableCell>
                       <TableCell className="text-center">
                         <Badge variant="outline" className={`text-[10px] px-1.5 py-0 ${STATUS_COLOR[e.status] ?? ""}`}>
-                          {e.status}
+                          {e.status === "archived_test" ? "Arsip Pengujian" : e.status}
                         </Badge>
                       </TableCell>
                     </TableRow>
