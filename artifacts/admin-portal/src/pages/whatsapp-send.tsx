@@ -94,7 +94,7 @@ interface WaGroup {
 
 const MESSAGE_TYPE_LABELS: Record<string, string> = {
   billing_delivery_guard: "Receipt WA Penagihan",
-  billing_delivery_hold: "Jeda Penagihan WA",
+  billing_delivery_hold: "Jeda penagihan · penerimaan belum terbukti",
   billing_owner_alert: "Peringatan Owner",
   invoice: "Notifikasi Invoice",
   overdue_reminder: "Pengingat Overdue",
@@ -108,7 +108,7 @@ const MESSAGE_TYPE_LABELS: Record<string, string> = {
 function StatusBadge({ status }: { status: WaLog["status"] }) {
   if (status === "recovered") return <Badge className="bg-green-100 text-green-700 border-green-200 text-[10px]">Penerimaan pulih</Badge>;
   if (status === "claimed" || status === "uncertain") return <Badge className="bg-orange-100 text-orange-800 border-orange-200 text-[10px]">Status pengiriman belum pasti</Badge>;
-  if (status === "suspected") return <Badge className="bg-orange-100 text-orange-800 border-orange-200 text-[10px]">Indikasi belum diterima · review Owner</Badge>;
+  if (status === "suspected") return <Badge className="bg-orange-100 text-orange-800 border-orange-200 text-[10px]">Belum ada bukti diterima · review Owner</Badge>;
   if (status === "delivered" || status === "read") return <Badge className="bg-green-100 text-green-700 border-green-200 text-[10px]">{status === "read" ? "Dibaca" : "Diterima"}</Badge>;
   if (status === "queued" || status === "accepted") return <Badge className="bg-blue-100 text-blue-700 border-blue-200 text-[10px]">Diajukan ke gateway</Badge>;
   if (status === "sent") return <Badge className="bg-green-100 text-green-700 border-green-200 text-[10px]"><CheckCircle2 className="h-2.5 w-2.5 mr-1" />Dikirim · belum terkonfirmasi diterima</Badge>;
@@ -809,6 +809,11 @@ export default function WhatsAppSend() {
                     </div>
                     {log.errorMessage && !log.messageType.startsWith("billing_") && (
                       <p className="text-xs text-red-500 mt-0.5 truncate">{log.errorMessage}</p>
+                    )}
+                    {log.messageType === "billing_delivery_hold" && log.status === "suspected" && (
+                      <p className="text-xs text-muted-foreground mt-0.5">
+                        Minimal 3 pesan berstatus SENT selama sekurangnya 72 jam belum memiliki bukti DELIVERY_ACK/READ. Ini bukan bukti nomor diblokir; penagihan dijeda untuk review Owner.
+                      </p>
                     )}
                     <p className="text-[10px] text-muted-foreground mt-0.5">
                       {new Date(log.createdAt).toLocaleString("id-ID")}
