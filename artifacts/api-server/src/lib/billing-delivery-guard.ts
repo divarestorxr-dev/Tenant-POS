@@ -67,9 +67,9 @@ export async function sendGuardedBilling(params: BillingParams, message: string,
   const episodeRecovered = hold && receipts.some(r => (r.status === "delivered" || r.status === "read") && "episode:" + r.id === hold.errorMessage);
   const activeHold = hold && !recovered && !episodeRecovered;
   if (hold && !activeHold) await db.update(waLogsTable).set({status:"recovered"}).where(and(eq(waLogsTable.id,hold.id), eq(waLogsTable.status,"suspected")));
-  const suspected = detectUndeliveredBilling(receipts);
-  if (activeHold || suspected) {
-    const episode = activeHold ? (hold.errorMessage ?? "").replace(/^episode:/, "") : suspected!.episode;
+  const undeliveredEvidence = detectUndeliveredBilling(receipts);
+  if (activeHold || undeliveredEvidence) {
+    const episode = activeHold ? (hold.errorMessage ?? "").replace(/^episode:/, "") : undeliveredEvidence!.episode;
     if (!activeHold) {
       // Serialise only the durable alert claim, never hold a transaction across a gateway call.
       await db.transaction(async tx => {
