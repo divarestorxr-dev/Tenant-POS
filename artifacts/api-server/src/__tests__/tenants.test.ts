@@ -1,6 +1,16 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { makeAuthAgent } from "./helpers/agent";
-import { createTestTenant, cleanupAll, TEST_PREFIX } from "./helpers/factory";
+import { createTestTenant, createTestBooking, createTestInvoice, track, getDefaultSiteId, getSportSiteId, cleanupAll, TEST_PREFIX } from "./helpers/factory";
+
+import { db } from "@workspace/db";
+import { tenantsTable, tenantBookingsTable, tenantInvoicesTable } from "@workspace/db/schema";
+import { eq } from "drizzle-orm";
+
+import { readFromSheet } from "../services/google-sheets";
+vi.mock("../services/google-sheets", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../services/google-sheets")>(),
+  readFromSheet: vi.fn(),
+}));
 
 let owner: any;
 let cashier: any;
@@ -100,6 +110,142 @@ describe("Fase 1+8 — Tenant CRUD & Validasi", () => {
         areaName: "",
       });
       expect(res.status).toBe(400);
+    });
+  });
+
+  describe("Atomic contract window regression (synthetic)", () => {
+    const start = "2026-07-01";
+    const oldEnd = "2026-12-31";
+    const newEnd = "2027-01-31";
+    const payload = (tenant: Awaited<ReturnType<typeof createTestTenant>>, end = newEnd) => ({
+      businessName: tenant.businessName, ownerName: tenant.ownerName, siteId: tenant.siteId,
+      contractStartDate: start, contractEndDate: end,
+    });
+
+    for (const getSite of [getDefaultSiteId, getSportSiteId]) {
+      it("extends active booking and tenant atomically, list/detail agree, invoice unchanged", async () => {
+        const siteId = await getSite();
+        const tenant = await createTestTenant({ siteId, contractStartDate: start, contractEndDate: oldEnd });
+        const booking = await createTestBooking(tenant.id, { siteId, unitCode: "QA-WINDOW-" + tenant.id, startDate: start, endDate: oldEnd });
+        const invoice = await createTestInvoice(tenant.id, booking.id, { siteId });
+        const response = await owner.put("/api/tenants/" + tenant.id).set("x-site-id", String(siteId)).send(payload(tenant));
+        expect(response.status, JSON.stringify(response.body)).toBe(200);
+        expect(response.body.contractEndDate).toBe(newEnd);
+        const list = await owner.get("/api/tenants").set("x-site-id", String(siteId));
+        expect(list.body.find((r: { id: number }) => r.id === tenant.id)).toMatchObject({ contractStartDate: start, contractEndDate: newEnd });
+        const detail = await owner.get("/api/tenants/" + tenant.id).set("x-site-id", String(siteId));
+        expect(detail.body.contractEndDate).toBe(newEnd);
+        const [actualBooking] = await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, booking.id));
+        expect(actualBooking).toEqual({ ...booking, endDate: newEnd, updatedAt: actualBooking.updatedAt });
+        const [actualInvoice] = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.id, invoice.id));
+        expect(actualInvoice).toEqual(invoice);
+      });
+    }
+
+    it("rejects overlap within site, including touching calendar dates, leaving both records unchanged", async () => {
+      const siteId = await getDefaultSiteId();
+      const tenant = await createTestTenant({ siteId, contractStartDate: start, contractEndDate: oldEnd });
+      const other = await createTestTenant({ siteId });
+      const unitCode = "QA-CONFLICT-" + tenant.id;
+      const booking = await createTestBooking(tenant.id, { siteId, unitCode, startDate: start, endDate: oldEnd });
+      await createTestBooking(other.id, { siteId, unitCode, startDate: newEnd, endDate: "2027-03-01", contractStatus: "draft" });
+      const result = await owner.put("/api/tenants/" + tenant.id).set("x-site-id", String(siteId)).send(payload(tenant));
+      expect(result.status).toBe(409);
+      expect((await db.select().from(tenantsTable).where(eq(tenantsTable.id, tenant.id)))[0]).toEqual(tenant);
+      expect((await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, booking.id)))[0]).toEqual(booking);
+    });
+
+    it("isolates other sites and preserves unrelated booking, including Owner ALL list", async () => {
+      const siteA = await getDefaultSiteId();
+      const siteB = await getSportSiteId();
+      const tenant = await createTestTenant({ siteId: siteA, contractStartDate: start, contractEndDate: oldEnd });
+      const other = await createTestTenant({ siteId: siteB });
+      const unitCode = "QA-SITES-" + tenant.id;
+      const booking = await createTestBooking(tenant.id, { siteId: siteA, unitCode, startDate: start, endDate: oldEnd });
+      const otherBooking = await createTestBooking(other.id, { siteId: siteB, unitCode, startDate: start, endDate: "2027-04-01" });
+      expect((await owner.put("/api/tenants/" + tenant.id).set("x-site-id", String(siteB)).send(payload(tenant))).status).toBe(404);
+      expect((await owner.put("/api/tenants/" + tenant.id).set("x-site-code", "ALL").send(payload(tenant))).status).toBe(200);
+      expect((await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, otherBooking.id)))[0]).toEqual(otherBooking);
+      expect((await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, booking.id)))[0].endDate).toBe(newEnd);
+      const all = await owner.get("/api/tenants").set("x-site-code", "ALL");
+      expect(all.body.find((r: { id: number }) => r.id === tenant.id).contractEndDate).toBe(newEnd);
+    });
+
+    it("rejects reversed/invalid/null active dates without writing", async () => {
+      const tenant = await createTestTenant({ contractStartDate: start, contractEndDate: oldEnd });
+      const booking = await createTestBooking(tenant.id, { startDate: start, endDate: oldEnd });
+      for (const end of ["2026-06-30", "2027-02-30", null]) {
+        const response = await owner.put("/api/tenants/" + tenant.id).send({ ...payload(tenant), contractEndDate: end });
+        expect(response.status).toBe(400);
+      }
+      expect((await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, booking.id)))[0]).toEqual(booking);
+      expect((await db.select().from(tenantsTable).where(eq(tenantsTable.id, tenant.id)))[0]).toEqual(tenant);
+    });
+
+    it("blocks ambiguity when multiple active bookings exist", async () => {
+      const tenant = await createTestTenant({ contractStartDate: start, contractEndDate: oldEnd });
+      const a = await createTestBooking(tenant.id, { unitCode: "QA-A-" + tenant.id, startDate: start, endDate: oldEnd });
+      const b = await createTestBooking(tenant.id, { unitCode: "QA-B-" + tenant.id, startDate: start, endDate: oldEnd });
+      expect((await owner.put("/api/tenants/" + tenant.id).send(payload(tenant))).status).toBe(409);
+      for (const booking of [a, b]) {
+        expect((await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, booking.id)))[0]).toEqual(booking);
+      }
+    });
+
+    it("rejects stale expected window but allows unrelated edits without reverting booking", async () => {
+      const tenant = await createTestTenant({ contractStartDate: start, contractEndDate: oldEnd });
+      const booking = await createTestBooking(tenant.id, { unitCode: "QA-STALE-" + tenant.id, startDate: start, endDate: oldEnd });
+      const first = await owner.put("/api/tenants/" + tenant.id).send(payload(tenant));
+      expect(first.status).toBe(200);
+      const stale = await owner.put("/api/tenants/" + tenant.id).send({
+        ...payload(tenant, "2027-02-28"), expectedContractWindow: { startDate: start, endDate: oldEnd, bookingId: booking.id },
+      });
+      expect(stale.status).toBe(409);
+      const edit = await owner.put("/api/tenants/" + tenant.id).send({ businessName: tenant.businessName, ownerName: "New owner synthetic" });
+      expect(edit.status).toBe(200);
+      expect((await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, booking.id)))[0].endDate).toBe(newEnd);
+    });
+
+    it("serializes overlapping booking create and tenant date extension for the same unit", async () => {
+      const siteId = await getDefaultSiteId();
+      const tenant = await createTestTenant({ siteId, contractStartDate: start, contractEndDate: oldEnd });
+      const other = await createTestTenant({ siteId });
+      const unitCode = "QA-RACE-" + tenant.id;
+      await createTestBooking(tenant.id, { siteId, unitCode, startDate: start, endDate: oldEnd });
+      const [extend, create] = await Promise.all([
+        owner.put("/api/tenants/" + tenant.id).set("x-site-id", String(siteId)).send(payload(tenant)),
+        owner.post("/api/bookings").set("x-site-id", String(siteId)).send({
+          tenantId: other.id, siteId, unitCode, startDate: "2027-01-01", endDate: "2027-03-01",
+          contractStatus: "draft", rentAmount: "0", totalAmount: "0",
+        }),
+      ]);
+      if (create.status === 201) track("bookings", create.body.id);
+      expect([[200, 409], [409, 201]]).toContainEqual([extend.status, create.status]);
+      const list = await owner.get("/api/tenants").set("x-site-id", String(siteId));
+      expect(list.body.find((r: { id: number }) => r.id === tenant.id).contractEndDate).toBe(extend.status === 200 ? newEnd : oldEnd);
+    });
+
+    it("preserves active contract dates on stale spreadsheet import and rejects ALL import", async () => {
+      const siteId = await getDefaultSiteId();
+      const tenant = await createTestTenant({ siteId, contractStartDate: start, contractEndDate: newEnd });
+      const booking = await createTestBooking(tenant.id, { siteId, startDate: start, endDate: newEnd });
+      vi.mocked(readFromSheet).mockResolvedValue([
+        ["nama usaha", "nama pemilik", "start_date", "end_date"],
+        [tenant.businessName, tenant.ownerName, start, oldEnd],
+      ]);
+      const result = await owner.post("/api/tenant-sheet-sync/import").set("x-site-id", String(siteId)).send({ spreadsheetId: "qa-synthetic" });
+      expect(result.status, JSON.stringify(result.body)).toBe(200);
+      expect(result.body.protectedContractDates).toBe(1);
+      expect((await db.select().from(tenantsTable).where(eq(tenantsTable.id, tenant.id)))[0].contractEndDate).toBe(newEnd);
+      expect((await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, booking.id)))[0]).toEqual(booking);
+      expect((await owner.post("/api/tenant-sheet-sync/import").set("x-site-code", "ALL").send({ spreadsheetId: "qa-synthetic" })).status).toBe(400);
+    });
+
+    it("supports standalone tenant dates with no active booking", async () => {
+      const tenant = await createTestTenant({ contractStartDate: start, contractEndDate: oldEnd });
+      const result = await owner.put("/api/tenants/" + tenant.id).send(payload(tenant));
+      expect(result.status).toBe(200);
+      expect(result.body.contractEndDate).toBe(newEnd);
     });
   });
 

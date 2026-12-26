@@ -84,6 +84,8 @@ const INVALIDATION_MAP: Record<string, string[][]> = {
   ],
   booking_updated: [
     ["/api/bookings"],
+    ["/api/mall-units"],
+    ["tenant-profile"],
     ["tenant-pos-floor-plan"],
     ["tenant-pos-overview"],
     ["rekap-tenant"],
@@ -100,6 +102,7 @@ const INVALIDATION_MAP: Record<string, string[][]> = {
   ],
   tenant_updated: [
     ["/api/tenants"],
+    ["tenant-profile"],
     ["all-tenants-list"],
     ["rekap-tenant"],
     ["laporan-tenants-list"],

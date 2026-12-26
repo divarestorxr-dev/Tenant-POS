@@ -1,11 +1,14 @@
 import { Router, type IRouter } from "express";
 import { db } from "@workspace/db";
-import { tenantsTable, systemSettingsTable } from "@workspace/db/schema";
+import { tenantsTable, systemSettingsTable, tenantBookingsTable } from "@workspace/db/schema";
 import { eq, and, inArray } from "drizzle-orm";
 import { requireAnyRole } from "../middlewares/auth";
 import { readFromSheet, writeToSheet, extractSheetId, getServiceAccountEmail } from "../services/google-sheets";
 import { logger } from "../lib/logger";
 import { z } from "zod";
+
+import { isConcreteSite } from "../lib/tenant-site-scope";
+import { ACTIVE_CONTRACT_STATUSES, ACTIVE_BOOKING_STATUSES, lockContractSite } from "../lib/contract-window";
 
 const router: IRouter = Router();
 
@@ -255,6 +258,8 @@ router.post("/tenant-sheet-sync/preview", requireAnyRole("owner", "admin"), asyn
 
 router.post("/tenant-sheet-sync/import", requireAnyRole("owner", "admin"), async (req, res) => {
   try {
+    const siteId = req.siteId;
+    if (!isConcreteSite(siteId)) { res.status(400).json({ error: "Pilih lokasi spesifik sebelum import tenant" }); return; }
     const { spreadsheetId: rawId, sheetName, mode = "upsert" } = req.body as {
       spreadsheetId: string;
       sheetName?: string;
@@ -289,17 +294,17 @@ router.post("/tenant-sheet-sync/import", requireAnyRole("owner", "admin"), async
       return;
     }
 
-    const siteId = req.siteId;
     const existingTenants = await db
       .select({ id: tenantsTable.id, businessName: tenantsTable.businessName, ownerName: tenantsTable.ownerName })
       .from(tenantsTable)
-      .where(siteId > 0 ? eq(tenantsTable.siteId, siteId) : undefined);
+      .where(eq(tenantsTable.siteId, siteId));
 
     const existingMap = new Map(existingTenants.map((t) => [`${t.businessName}|${t.ownerName}`.toLowerCase(), t.id]));
 
     let inserted = 0;
     let updated = 0;
     let skipped = 0;
+    let protectedContractDates = 0;
 
     for (const t of parsed) {
       const key = `${t.businessName}|${t.ownerName}`.toLowerCase();
@@ -307,7 +312,14 @@ router.post("/tenant-sheet-sync/import", requireAnyRole("owner", "admin"), async
 
       if (existingId) {
         if (mode === "insert_only") { skipped++; continue; }
-        await db.update(tenantsTable)
+        const protectedDates = await db.transaction(async tx => {
+          await lockContractSite(tx, siteId);
+          const [booking] = await tx.select({ id: tenantBookingsTable.id }).from(tenantBookingsTable).where(and(
+            eq(tenantBookingsTable.tenantId, existingId), eq(tenantBookingsTable.siteId, siteId),
+            inArray(tenantBookingsTable.contractStatus, ACTIVE_CONTRACT_STATUSES),
+            inArray(tenantBookingsTable.bookingStatus, ACTIVE_BOOKING_STATUSES),
+          )).limit(1);
+          await tx.update(tenantsTable)
           .set({
             phone: t.phone,
             email: t.email,
@@ -321,24 +333,26 @@ router.post("/tenant-sheet-sync/import", requireAnyRole("owner", "admin"), async
             defaultWaterChargeAmount: t.defaultWaterChargeAmount,
             defaultOtherChargeAmount: t.defaultOtherChargeAmount,
             defaultTrashChargeAmount: t.defaultTrashChargeAmount,
-            contractStartDate: t.contractStartDate,
-            contractEndDate: t.contractEndDate,
+            ...(booking ? {} : { contractStartDate: t.contractStartDate, contractEndDate: t.contractEndDate }),
             notes: t.notes,
             updatedAt: new Date(),
           })
-          .where(eq(tenantsTable.id, existingId));
+          .where(and(eq(tenantsTable.id, existingId), eq(tenantsTable.siteId, siteId)));
+          return Boolean(booking);
+        });
+        if (protectedDates) protectedContractDates++;
         updated++;
       } else {
         await db.insert(tenantsTable).values({
           ...t,
-          siteId: siteId > 0 ? siteId : null,
+          siteId,
         });
         inserted++;
       }
     }
 
     logger.info({ inserted, updated, skipped, validationErrors, totalRows: rawParsed.length, siteId }, "[tenant-sheet-sync] Import selesai");
-    res.json({ inserted, updated, skipped, totalRows: rawParsed.length, validationErrors });
+    res.json({ inserted, updated, skipped, totalRows: rawParsed.length, validationErrors, protectedContractDates });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     logger.warn({ err }, "[tenant-sheet-sync] Import gagal");
