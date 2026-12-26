@@ -145,9 +145,10 @@ function validateProductionEnv(): void {
 }
 
 export async function runMigrationsAndScheduler(): Promise<void> {
+  const migrationSetting = process.env["RUN_DB_MIGRATIONS_ON_STARTUP"];
   const shouldRunMigrations =
-    process.env["NODE_ENV"] !== "production" ||
-    process.env["RUN_DB_MIGRATIONS_ON_STARTUP"] === "true";
+    migrationSetting !== "false" &&
+    (process.env["NODE_ENV"] !== "production" || migrationSetting === "true");
 
   if (shouldRunMigrations) {
     try {
@@ -164,7 +165,7 @@ export async function runMigrationsAndScheduler(): Promise<void> {
     }
   } else {
     logger.info(
-      "[migrate] Startup migration production dilewati; set RUN_DB_MIGRATIONS_ON_STARTUP=true hanya saat migration memang perlu dijalankan.",
+      "[migrate] Startup migration dilewati; set RUN_DB_MIGRATIONS_ON_STARTUP=true hanya saat migration memang perlu dijalankan.",
     );
   }
 

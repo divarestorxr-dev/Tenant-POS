@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   runUsersIdTextMigration: vi.fn(),
@@ -51,9 +51,35 @@ import { runMigrationsAndScheduler } from "../index";
 describe("startup migration failure smoke", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("NODE_ENV", "test");
+    vi.stubEnv("RUN_DB_MIGRATIONS_ON_STARTUP", undefined);
     mocks.runUsersIdTextMigration.mockResolvedValue(undefined);
     mocks.runMigrations.mockResolvedValue(undefined);
     mocks.poolQuery.mockResolvedValue({ rows: [{ ok: 1 }] });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each([
+    ["development", "false", false],
+    ["production", "false", false],
+    ["development", "true", true],
+    ["production", "true", true],
+    ["development", undefined, true],
+    ["production", undefined, false],
+  ] as const)("migration policy NODE_ENV=%s, flag=%s", async (nodeEnv, flag, shouldRun) => {
+    vi.stubEnv("NODE_ENV", nodeEnv);
+    vi.stubEnv("RUN_DB_MIGRATIONS_ON_STARTUP", flag);
+
+    await runMigrationsAndScheduler();
+
+    expect(mocks.runUsersIdTextMigration).toHaveBeenCalledTimes(shouldRun ? 1 : 0);
+    expect(mocks.runMigrations).toHaveBeenCalledTimes(shouldRun ? 1 : 0);
+    expect(mocks.poolQuery).toHaveBeenCalledExactlyOnceWith("select 1 as ok");
+    expect(mocks.startOverdueScheduler).toHaveBeenCalledTimes(1);
+    expect(mocks.startSheetSyncScheduler).toHaveBeenCalledTimes(1);
   });
 
   it("tetap menyalakan scheduler overdue dan sheet sync saat users-id migration gagal", async () => {
