@@ -29,6 +29,8 @@ import { runInvoiceNotificationCheck } from "../lib/overdue-scheduler";
 
 import { getSiteCompanyMapping, retainsRecordCompany } from "../lib/tenant-company-relation";
 
+import { type ContractWindowTx, ContractWindowError, lockContractSite, checkContractOverlap } from "../lib/contract-window";
+
 const router: IRouter = Router();
 
 router.use("/bookings", requireAnyRole("owner", "admin", "finance"));
@@ -146,7 +148,7 @@ const contractValidationSchema = z.object({
   }
 });
 
-async function syncTenantContractWindow(params: {
+async function syncTenantContractWindow(tx: ContractWindowTx, params: {
   tenantId: number;
   siteId: number | null;
   startDate: string | null | undefined;
@@ -156,7 +158,7 @@ async function syncTenantContractWindow(params: {
   if (!isConcreteSite(params.siteId) || !params.startDate || !params.endDate) return;
   if (!["active", "expiring_soon"].includes(params.contractStatus ?? "")) return;
 
-  await db
+  await tx
     .update(tenantsTable)
     .set({
       contractStartDate: params.startDate,
@@ -164,40 +166,6 @@ async function syncTenantContractWindow(params: {
       updatedAt: new Date(),
     })
     .where(and(eq(tenantsTable.id, params.tenantId), eq(tenantsTable.siteId, params.siteId)));
-}
-
-async function checkUnitOverlap(
-  unitCode: string,
-  startDate: string,
-  endDate: string,
-  siteId: number,
-  excludeId?: number,
-): Promise<boolean> {
-  const conditions = [
-    eq(tenantBookingsTable.unitCode, unitCode),
-    eq(tenantBookingsTable.siteId, siteId),
-    lt(tenantBookingsTable.startDate, endDate),
-    gte(tenantBookingsTable.endDate, startDate),
-  ];
-
-  const statusFilter = or(
-    eq(tenantBookingsTable.contractStatus, "active"),
-    eq(tenantBookingsTable.contractStatus, "draft"),
-    eq(tenantBookingsTable.contractStatus, "expiring_soon"),
-  );
-  conditions.push(statusFilter!);
-
-  if (excludeId !== undefined) {
-    conditions.push(ne(tenantBookingsTable.id, excludeId));
-  }
-
-  const existing = await db
-    .select({ id: tenantBookingsTable.id })
-    .from(tenantBookingsTable)
-    .where(and(...conditions))
-    .limit(1);
-
-  return existing.length > 0;
 }
 
 // ─── GET /bookings/next-contract-number ──────────────────────────────────────
@@ -325,32 +293,25 @@ router.post("/bookings", async (req, res) => {
       orderNumber: parsed.data.orderNumber?.trim() || autoOrderNumber,
     };
 
-    if (data.unitCode && data.startDate && data.endDate) {
-      const hasOverlap = await checkUnitOverlap(data.unitCode, data.startDate, data.endDate, siteId);
-      if (hasOverlap) {
-        res.status(409).json({ error: "Unit sudah dibooking pada periode yang sama" });
-        return;
+    const { booking, withTenant } = await db.transaction(async tx => {
+      await lockContractSite(tx, siteId);
+      const [stillTenant] = await tx.select({ id: tenantsTable.id }).from(tenantsTable)
+        .where(and(eq(tenantsTable.id, data.tenantId), eq(tenantsTable.siteId, siteId))).for("update");
+      if (!stillTenant) throw new ContractWindowError(404, "Tenant tidak ditemukan pada lokasi aktif");
+      if (data.unitCode && data.startDate && data.endDate &&
+          await checkContractOverlap(tx, data.unitCode, data.startDate, data.endDate, siteId)) {
+        throw new ContractWindowError(409, "Unit sudah dibooking pada periode yang sama");
       }
-    }
-
-    const [booking] = await db
-      .insert(tenantBookingsTable)
-      .values(data)
-      .returning();
-
-    await syncTenantContractWindow({
-      tenantId: booking.tenantId,
-      siteId: booking.siteId,
-      startDate: booking.startDate,
-      endDate: booking.endDate,
-      contractStatus: booking.contractStatus,
+      const [booking] = await tx.insert(tenantBookingsTable).values(data).returning();
+      await syncTenantContractWindow(tx, {
+        tenantId: booking.tenantId, siteId: booking.siteId,
+        startDate: booking.startDate, endDate: booking.endDate, contractStatus: booking.contractStatus,
+      });
+      const [withTenant] = await tx.select(bookingSelect).from(tenantBookingsTable)
+        .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
+        .where(eq(tenantBookingsTable.id, booking.id));
+      return { booking, withTenant };
     });
-
-    const [withTenant] = await db
-      .select(bookingSelect)
-      .from(tenantBookingsTable)
-      .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
-      .where(eq(tenantBookingsTable.id, booking.id));
 
     logAudit(req, {
       action: "create_booking",
@@ -439,6 +400,7 @@ router.post("/bookings", async (req, res) => {
       }
     }
   } catch (err) {
+    if (err instanceof ContractWindowError) { res.status(err.status).json({ error: err.message }); return; }
     req.log.error(err, "Failed to create booking");
     res.status(500).json({ error: "Gagal membuat kontrak" });
   }
@@ -494,60 +456,42 @@ router.put("/bookings/:id", async (req, res) => {
 
   try {
     const condition = and(eq(tenantBookingsTable.id, id), siteScope(tenantBookingsTable.siteId, req.siteId));
-    const [before] = await db
-      .select(bookingSelect)
-      .from(tenantBookingsTable)
-      .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
-      .where(condition);
-
-    if (!before) { res.status(404).json({ error: "Kontrak tidak ditemukan" }); return; }
-    if (!isConcreteSite(before.siteId) || !retainsRecordSite(before.siteId, parsed.data.siteId)) {
-      res.status(400).json({ error: "Lokasi booking tidak dapat diubah melalui edit kontrak" });
-      return;
+    const [scope] = await db.select({ siteId: tenantBookingsTable.siteId }).from(tenantBookingsTable).where(condition);
+    if (!scope) { res.status(404).json({ error: "Kontrak tidak ditemukan" }); return; }
+    if (!isConcreteSite(scope.siteId) || !retainsRecordSite(scope.siteId, parsed.data.siteId)) {
+      res.status(400).json({ error: "Lokasi booking tidak dapat diubah melalui edit kontrak" }); return;
     }
-    const siteId = before.siteId;
-    const [tenant] = await db.select({ siteId: tenantsTable.siteId }).from(tenantsTable)
-      .where(and(eq(tenantsTable.id, parsed.data.tenantId), eq(tenantsTable.siteId, siteId))).limit(1);
-    if (!tenant) { res.status(404).json({ error: "Tenant tidak ditemukan pada lokasi kontrak" }); return; }
-
-    if (!retainsRecordCompany(before.companyId, parsed.data.companyId)) {
-      res.status(400).json({ error: "Relasi perusahaan booking memerlukan rekonsiliasi terpisah" });
-      return;
-    }
-    const { companyId: _companyId, ...changes } = parsed.data;
-    const data = { ...changes, siteId };
-    if (data.unitCode && data.startDate && data.endDate) {
-      const hasOverlap = await checkUnitOverlap(data.unitCode, data.startDate, data.endDate, siteId, id);
-      if (hasOverlap) {
-        res.status(409).json({ error: "Unit sudah dibooking pada periode yang sama" });
-        return;
+    const siteId = scope.siteId;
+    const { before, withTenant } = await db.transaction(async tx => {
+      await lockContractSite(tx, siteId);
+      const [before] = await tx.select(bookingSelect).from(tenantBookingsTable)
+        .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
+        .where(and(condition, eq(tenantBookingsTable.siteId, siteId)));
+      if (!before) throw new ContractWindowError(404, "Kontrak tidak ditemukan");
+      const [tenant] = await tx.select({ siteId: tenantsTable.siteId }).from(tenantsTable)
+        .where(and(eq(tenantsTable.id, parsed.data.tenantId), eq(tenantsTable.siteId, siteId))).for("update");
+      if (!tenant) throw new ContractWindowError(404, "Tenant tidak ditemukan pada lokasi kontrak");
+      if (!retainsRecordCompany(before.companyId, parsed.data.companyId)) {
+        throw new ContractWindowError(400, "Relasi perusahaan booking memerlukan rekonsiliasi terpisah");
       }
-    }
-
-    const [updated] = await db
-      .update(tenantBookingsTable)
-      .set({ ...data, updatedAt: new Date() })
-      .where(and(condition, eq(tenantBookingsTable.siteId, siteId)))
-      .returning();
-
-    if (!updated) {
-      res.status(404).json({ error: "Kontrak tidak ditemukan" });
-      return;
-    }
-
-    await syncTenantContractWindow({
-      tenantId: updated.tenantId,
-      siteId: updated.siteId,
-      startDate: updated.startDate,
-      endDate: updated.endDate,
-      contractStatus: updated.contractStatus,
+      const { companyId: _companyId, ...changes } = parsed.data;
+      const data = { ...changes, siteId };
+      if (data.unitCode && data.startDate && data.endDate &&
+          await checkContractOverlap(tx, data.unitCode, data.startDate, data.endDate, siteId, id)) {
+        throw new ContractWindowError(409, "Unit sudah dibooking pada periode yang sama");
+      }
+      const [updated] = await tx.update(tenantBookingsTable).set({ ...data, updatedAt: new Date() })
+        .where(and(condition, eq(tenantBookingsTable.siteId, siteId))).returning();
+      if (!updated) throw new ContractWindowError(404, "Kontrak tidak ditemukan");
+      await syncTenantContractWindow(tx, {
+        tenantId: updated.tenantId, siteId: updated.siteId,
+        startDate: updated.startDate, endDate: updated.endDate, contractStatus: updated.contractStatus,
+      });
+      const [withTenant] = await tx.select(bookingSelect).from(tenantBookingsTable)
+        .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
+        .where(eq(tenantBookingsTable.id, id));
+      return { before, withTenant };
     });
-
-    const [withTenant] = await db
-      .select(bookingSelect)
-      .from(tenantBookingsTable)
-      .leftJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
-      .where(eq(tenantBookingsTable.id, id));
 
     await logAudit(req, {
       action: "update_booking",
@@ -664,6 +608,7 @@ router.put("/bookings/:id", async (req, res) => {
       }
     }
   } catch (err) {
+    if (err instanceof ContractWindowError) { res.status(err.status).json({ error: err.message }); return; }
     req.log.error(err, "Failed to update booking");
     res.status(500).json({ error: "Gagal memperbarui kontrak" });
   }
