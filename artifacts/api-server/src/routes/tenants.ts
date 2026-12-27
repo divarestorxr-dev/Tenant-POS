@@ -10,7 +10,18 @@ import { requireAnyRole } from "../middlewares/auth";
 import { logAudit } from "../lib/audit";
 import { sseBroker } from "../lib/sse-broker";
 
+import { siteScope, isConcreteSite, retainsRecordSite, retainsRecordCompany, ACTIVE_CONTRACT_STATUSES, ACTIVE_BOOKING_STATUSES, ContractWindowError, lockContractSite, checkContractOverlap } from "../lib/contract-window";
+
 const router: IRouter = Router();
+
+
+function validContractDate(date: string | null): boolean {
+  if (date === null) return true;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith("0000-")) return false;
+  const value = new Date(date + "T00:00:00Z");
+  return !Number.isNaN(value.getTime()) && value.toISOString().slice(0, 10) === date;
+}
+
 
 router.use("/tenants", requireAnyRole("owner", "admin"));
 
@@ -40,11 +51,13 @@ router.get("/tenants", async (req, res) => {
           contractEndDate: tenantBookingsTable.endDate,
         })
         .from(tenantBookingsTable)
+        .innerJoin(tenantsTable, and(eq(tenantBookingsTable.tenantId, tenantsTable.id), eq(tenantBookingsTable.siteId, tenantsTable.siteId)))
         .where(
           and(
             inArray(tenantBookingsTable.tenantId, tenantIds),
-            inArray(tenantBookingsTable.contractStatus, ["active", "expiring_soon"]),
-            inArray(tenantBookingsTable.bookingStatus, ["aktif", "active", "confirmed"]),
+            siteScope(tenantBookingsTable.siteId, siteId),
+            inArray(tenantBookingsTable.contractStatus, ACTIVE_CONTRACT_STATUSES),
+            inArray(tenantBookingsTable.bookingStatus, ACTIVE_BOOKING_STATUSES),
           ),
         )
         .orderBy(asc(tenantBookingsTable.tenantId), desc(tenantBookingsTable.id)),
@@ -65,11 +78,12 @@ router.get("/tenants", async (req, res) => {
         .groupBy(tenantInvoicesTable.tenantId),
     ]);
 
-    const activeBookingMap = new Map<number, { startDate: string | null; endDate: string | null }>();
+    const activeBookingMap = new Map<number, { id: number; startDate: string | null; endDate: string | null }>();
     for (const b of activeBookingRows) {
       // orderBy id DESC: baris pertama per tenant = booking aktif terbaru.
       if (!activeBookingMap.has(b.tenantId)) {
         activeBookingMap.set(b.tenantId, {
+          id: b.bookingId,
           startDate: b.contractStartDate,
           endDate: b.contractEndDate,
         });
@@ -81,6 +95,7 @@ router.get("/tenants", async (req, res) => {
       const activeBooking = activeBookingMap.get(t.id);
       return {
         ...t,
+        contractBookingId: activeBooking?.id ?? null,
         contractStartDate: activeBooking?.startDate ?? t.contractStartDate ?? null,
         contractEndDate: activeBooking?.endDate ?? t.contractEndDate ?? null,
         totalOutstanding: outstandingMap.get(t.id) ?? 0,
@@ -242,26 +257,92 @@ router.put("/tenants/:id", async (req, res) => {
     res.status(400).json({ error: "ID tidak valid" });
     return;
   }
-  const parsed = insertTenantSchema.safeParse(req.body);
+  const hasDates = req.body?.contractStartDate !== undefined || req.body?.contractEndDate !== undefined;
+  const parsed = (hasDates ? insertTenantSchema.partial() : insertTenantSchema).safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.message });
     return;
   }
   try {
-    const [before] = await db.select().from(tenantsTable).where(eq(tenantsTable.id, id));
-    const [tenant] = await db
-      .update(tenantsTable)
-      .set({ ...parsed.data, updatedAt: new Date() })
-      .where(eq(tenantsTable.id, id))
-      .returning();
-    if (!tenant) {
-      res.status(404).json({ error: "Tenant tidak ditemukan" });
-      return;
-    }
+    const condition = and(eq(tenantsTable.id, id), siteScope(tenantsTable.siteId, req.siteId));
+    const changes = Object.fromEntries(Object.entries(parsed.data).filter(([key]) => key !== "siteId" && Object.hasOwn(req.body, key))) as Partial<typeof parsed.data>;
+    const writesDates = changes.contractStartDate !== undefined || changes.contractEndDate !== undefined;
+    const { before, tenant, bookingChange } = await db.transaction(async (tx) => {
+      const [scope] = await tx.select({ siteId: tenantsTable.siteId }).from(tenantsTable).where(condition);
+      if (!scope) throw new ContractWindowError(404, "Tenant tidak ditemukan");
+      if (isConcreteSite(scope.siteId)) await lockContractSite(tx, scope.siteId);
+      const [before] = await tx.select().from(tenantsTable).where(and(condition, sql`${tenantsTable.siteId} IS NOT DISTINCT FROM ${scope.siteId}`)).for("update");
+      if (!before) throw new ContractWindowError(404, "Tenant tidak ditemukan");
+      if (!retainsRecordSite(before.siteId, parsed.data.siteId)) {
+        throw new ContractWindowError(400, "Lokasi tenant tidak dapat diubah melalui edit tenant");
+      }
+      if (writesDates && !retainsRecordCompany(before.companyId, parsed.data.companyId)) {
+        throw new ContractWindowError(400, "Relasi perusahaan tenant memerlukan rekonsiliasi terpisah");
+      }
+
+      let bookingChange: { id: number; before: { startDate: string | null; endDate: string | null }; after: { startDate: string; endDate: string } } | null = null;
+      if (writesDates) {
+        if (!isConcreteSite(before.siteId)) {
+          throw new ContractWindowError(409, "Lokasi tenant harus valid sebelum memperbarui periode kontrak");
+        }
+        const siteId = before.siteId;
+        const bookings = await tx.select().from(tenantBookingsTable).where(and(
+          eq(tenantBookingsTable.tenantId, id),
+          eq(tenantBookingsTable.siteId, siteId),
+          inArray(tenantBookingsTable.contractStatus, ACTIVE_CONTRACT_STATUSES),
+          inArray(tenantBookingsTable.bookingStatus, ACTIVE_BOOKING_STATUSES),
+        )).orderBy(desc(tenantBookingsTable.id)).for("update");
+        const booking = bookings[0];
+        const currentStart = booking?.startDate ?? before.contractStartDate;
+        const currentEnd = booking?.endDate ?? before.contractEndDate;
+        const expected = req.body?.expectedContractWindow;
+        if (expected !== undefined && (!expected || typeof expected !== "object" ||
+            expected.startDate !== currentStart || expected.endDate !== currentEnd ||
+            expected.bookingId !== (booking?.id ?? null))) {
+          throw new ContractWindowError(409, "Kontrak telah berubah; muat ulang data tenant sebelum menyimpan");
+        }
+
+        const startDate = changes.contractStartDate === undefined ? currentStart : changes.contractStartDate;
+        const endDate = changes.contractEndDate === undefined ? currentEnd : changes.contractEndDate;
+        if (!validContractDate(startDate) || !validContractDate(endDate) ||
+            (startDate !== null && endDate !== null && endDate <= startDate)) {
+          throw new ContractWindowError(400, "Periode kontrak tidak valid; tanggal selesai harus setelah tanggal mulai");
+        }
+        if (booking && (startDate !== booking.startDate || endDate !== booking.endDate)) {
+          if (bookings.length !== 1) {
+            throw new ContractWindowError(409, "Lebih dari satu booking aktif; pilih kontrak yang benar melalui Booking Tenant");
+          }
+          if (booking.companyId !== null && booking.companyId !== before.companyId) {
+            throw new ContractWindowError(409, "Perusahaan booking tidak sesuai tenant");
+          }
+          if (!startDate || !endDate) {
+            throw new ContractWindowError(400, "Tanggal mulai dan selesai wajib untuk booking aktif");
+          }
+          if (booking.unitCode && await checkContractOverlap(tx, booking.unitCode, startDate, endDate, siteId, booking.id)) {
+            throw new ContractWindowError(409, "Unit sudah dibooking pada periode yang sama");
+          }
+          const [updatedBooking] = await tx.update(tenantBookingsTable)
+            .set({ startDate, endDate, updatedAt: new Date() })
+            .where(and(eq(tenantBookingsTable.id, booking.id), eq(tenantBookingsTable.tenantId, id), eq(tenantBookingsTable.siteId, siteId)))
+            .returning({ id: tenantBookingsTable.id });
+          if (!updatedBooking) throw new ContractWindowError(409, "Booking berubah; muat ulang data tenant");
+          bookingChange = { id: booking.id, before: { startDate: booking.startDate, endDate: booking.endDate }, after: { startDate, endDate } };
+        }
+        // Mirror the canonical window in the tenant master, in the same transaction.
+        changes.contractStartDate = startDate;
+        changes.contractEndDate = endDate;
+      }
+      const [tenant] = await tx.update(tenantsTable)
+        .set({ ...changes, updatedAt: new Date() })
+        .where(and(condition, sql`${tenantsTable.siteId} IS NOT DISTINCT FROM ${before.siteId}`))
+        .returning();
+      if (!tenant) throw new ContractWindowError(404, "Tenant tidak ditemukan");
+      return { before, tenant, bookingChange };
+    });
 
     // Sync harga sewa ke mall_units jika defaultRentAmount berubah
     const oldRent = Number(before?.defaultRentAmount ?? 0);
-    const newRent = Number(parsed.data.defaultRentAmount ?? 0);
+    const newRent = Number(changes.defaultRentAmount ?? 0);
     if (newRent > 0 && newRent !== oldRent) {
       try {
         const syncedUnitCodes = new Set<string>();
@@ -322,9 +403,25 @@ router.put("/tenants/:id", async (req, res) => {
       beforeData: before,
       afterData: tenant,
     });
+    if (bookingChange) {
+      void logAudit(req, {
+        action: "update_booking_contract_window_from_tenant",
+        entityType: "booking",
+        entityId: bookingChange.id,
+        beforeData: bookingChange.before,
+        afterData: bookingChange.after,
+      });
+      sseBroker.publish("booking_updated", { bookingId: bookingChange.id });
+    }
     sseBroker.publish("tenant_updated", { tenantId: id, action: "updated" });
     res.json(tenant);
   } catch (err) {
+    if (err instanceof ContractWindowError) { res.status(err.status).json({ error: err.message }); return; }
+    const code = (err as { code?: string; cause?: { code?: string } })?.cause?.code ?? (err as { code?: string })?.code;
+    if (code === "40001" || code === "40P01") {
+      res.status(409).json({ error: "Data kontrak berubah bersamaan; muat ulang lalu coba lagi" });
+      return;
+    }
     req.log.error(err, "Failed to update tenant");
     res.status(500).json({ error: "Gagal memperbarui tenant" });
   }
