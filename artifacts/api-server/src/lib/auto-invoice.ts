@@ -86,13 +86,13 @@ function toDateStr(d: Date): string {
  * Jika hari melebihi akhir bulan tujuan (misal 31 Jan + 1 bln), pakai hari terakhir bulan itu.
  */
 export function addMonths(base: Date, months: number): Date {
-  const targetMonth = base.getMonth() + months;
-  const year = base.getFullYear() + Math.floor(targetMonth / 12);
+  const targetMonth = base.getUTCMonth() + months;
+  const year = base.getUTCFullYear() + Math.floor(targetMonth / 12);
   const month = ((targetMonth % 12) + 12) % 12;
-  const day = base.getDate();
-  // Clamp ke hari terakhir bulan jika perlu
-  const lastDay = new Date(year, month + 1, 0).getDate();
-  return new Date(year, month, Math.min(day, lastDay));
+  const day = base.getUTCDate();
+  // Billing dates are calendar dates, independent of the server timezone.
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month, Math.min(day, lastDay)));
 }
 
 /**
@@ -101,7 +101,7 @@ export function addMonths(base: Date, months: number): Date {
  */
 export function calcPeriodEnd(periodStart: Date): Date {
   const nextStart = addMonths(periodStart, 1);
-  return new Date(nextStart.getFullYear(), nextStart.getMonth(), nextStart.getDate() - 1);
+  return new Date(nextStart.getTime() - 24 * 60 * 60 * 1000);
 }
 
 /**
@@ -154,7 +154,16 @@ async function insertOneInvoice(opts: {
   for (let attempt = 0; attempt < 3; attempt++) {
     const invoiceNumber = await generateInvoiceNumber(siteId);
     try {
-      const insertResult = await db.execute(sql`
+      const id = await db.transaction(async (tx) => {
+        // Serialize automatic writers for the same booking. The deployed
+        // schema does not necessarily contain a booking/period unique index.
+        const locked = await tx.execute(sql`
+          SELECT id FROM tenant_bookings WHERE id = ${bookingId} FOR UPDATE
+        `);
+        if (!(locked as unknown as { rows: { id: number }[] }).rows.length) {
+          throw new Error("Booking untuk invoice otomatis tidak ditemukan");
+        }
+        const insertResult = await tx.execute(sql`
         INSERT INTO tenant_invoices (
           site_id, tenant_id, booking_id, unit_code,
           invoice_number, period_start, period_end, due_date,
@@ -162,24 +171,36 @@ async function insertOneInvoice(opts: {
           other_charge_amount, trash_charge_amount, discount_amount, penalty_amount,
           tax_amount, subtotal, total_amount,
           paid_amount, outstanding_amount, status
-        ) VALUES (
+        )
+        SELECT
           ${siteId}, ${tenantId}, ${bookingId}, ${unitCode},
           ${invoiceNumber}, ${periodStartStr}, ${periodEndStr}, ${dueDateStr},
           ${String(rentAmount)}, ${String(serviceChargeAmount)}, ${String(electricityChargeAmount)}, ${String(waterChargeAmount)},
           ${String(otherChargeAmount)}, ${String(trashChargeAmount)}, '0', '0',
           ${taxAmount}, ${subtotal}, ${totalAmount},
           '0', ${outstandingAmount}, ${status}
+        WHERE NOT EXISTS (
+          SELECT 1 FROM tenant_invoices existing
+          WHERE existing.booking_id = ${bookingId}
+            AND (
+              existing.period_start = ${periodStartStr}::date
+              OR (
+                existing.status <> 'cancelled'
+                AND existing.period_start <= ${periodEndStr}::date
+                AND existing.period_end >= ${periodStartStr}::date
+              )
+            )
         )
-        ON CONFLICT (booking_id, period_start) WHERE booking_id IS NOT NULL DO NOTHING
         RETURNING id
-      `);
-      const id = (insertResult as unknown as { rows: { id: number }[] }).rows[0]?.id ?? null;
+        `);
+        return (insertResult as unknown as { rows: { id: number }[] }).rows[0]?.id ?? null;
+      });
       if (id) {
         logger.info(
           `[auto-invoice] Invoice ${invoiceNumber} (${periodStartStr}) dibuat (bookingId=${bookingId}, total=${totalAmount})`,
         );
       } else {
-        logger.debug(`[auto-invoice] Invoice ${periodStartStr} sudah ada secara concurrent, dilewati (bookingId=${bookingId})`);
+        logger.debug(`[auto-invoice] Invoice ${periodStartStr} sudah ada atau tumpang tindih, dilewati (bookingId=${bookingId})`);
       }
       return id;
     } catch (err: unknown) {
@@ -259,12 +280,16 @@ export async function createAllInvoicesForBooking(opts: {
 
   const baseDate = new Date(startDate + "T00:00:00Z");
   const contractEndDate = opts.endDate ? new Date(opts.endDate + "T00:00:00Z") : null;
+  if (Number.isNaN(baseDate.getTime()) ||
+      (contractEndDate && (Number.isNaN(contractEndDate.getTime()) || contractEndDate < baseDate))) {
+    throw new Error("Periode kontrak untuk invoice otomatis tidak valid");
+  }
   const now = new Date();
   const createdIds: number[] = [];
 
-  // Ambil bulan yang sudah ada invoice untuk booking ini (idempotency)
+  // Exact starts remain idempotent even for historical cancelled invoices.
   const existingResult = await db.execute(
-    sql`SELECT period_start FROM tenant_invoices WHERE booking_id = ${bookingId}`
+    sql`SELECT period_start FROM tenant_invoices WHERE booking_id = ${bookingId} AND period_start IS NOT NULL`
   );
   const existingMonths = new Set(
     (existingResult as unknown as { rows: { period_start: string }[] }).rows.map((r) => r.period_start.slice(0, 10))
@@ -279,7 +304,11 @@ export async function createAllInvoicesForBooking(opts: {
       );
       break;
     }
-    const monthEnd = calcPeriodEnd(monthStart);
+    // Anchor both boundaries to the original contract start. For a Jan 31
+    // contract the next starts are Feb 28 and Mar 31, with no uncovered days.
+    const nextStart = addMonths(baseDate, i + 1);
+    const naturalEnd = new Date(nextStart.getTime() - 24 * 60 * 60 * 1000);
+    const monthEnd = contractEndDate && contractEndDate < naturalEnd ? contractEndDate : naturalEnd;
     // Jatuh tempo = tanggal terbit + 5 hari
     const dueDate = new Date(monthStart.getTime() + 5 * 24 * 60 * 60 * 1000);
 
