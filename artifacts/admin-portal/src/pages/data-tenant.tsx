@@ -776,8 +776,14 @@ export default function DataTenant() {
       const oldEnd = editTarget.contractEndDate ?? null;
       const { contractStartDate, contractEndDate, ...otherFields } = payload;
       const datesChanged = contractStartDate !== oldStart || contractEndDate !== oldEnd;
+      // A date-only save must not replay stale rent, identity, or other form fields.
+      const changedFields = Object.fromEntries(Object.entries(otherFields).filter(([key, value]) => {
+        const original = editTarget[key as keyof Tenant];
+        if (key.startsWith("default") && key.endsWith("Amount")) return String(value ?? "0") !== String(original || "0") && Number(value) !== Number(original ?? 0);
+        return String(value ?? "") !== String(original ?? "");
+      })) as Partial<TenantForm>;
       updateMutation.mutate({ id: editTarget.id, siteId: activeSiteId, data: datesChanged ? {
-        ...payload, expectedContractWindow: { startDate: oldStart, endDate: oldEnd, bookingId: editTarget.contractBookingId ?? null },
+        ...changedFields, contractStartDate, contractEndDate, expectedContractWindow: { startDate: oldStart, endDate: oldEnd, bookingId: editTarget.contractBookingId ?? null },
       } : otherFields });
     } else {
       createMutation.mutate(payload);

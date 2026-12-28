@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { makeAuthAgent } from "./helpers/agent";
-import { createTestTenant, createTestBooking, createTestInvoice, track, getDefaultSiteId, getSportSiteId, cleanupAll, TEST_PREFIX } from "./helpers/factory";
+import { createTestTenant, createTestBooking, createTestInvoice, createTestUnit, track, getDefaultSiteId, getSportSiteId, cleanupAll, TEST_PREFIX } from "./helpers/factory";
 
 import { db } from "@workspace/db";
-import { tenantsTable, tenantBookingsTable, tenantInvoicesTable } from "@workspace/db/schema";
+import { tenantsTable, tenantBookingsTable, tenantInvoicesTable, mallUnitsTable } from "@workspace/db/schema";
 import { eq } from "drizzle-orm";
 
 import { readFromSheet } from "../services/google-sheets";
@@ -125,18 +125,23 @@ describe("Fase 1+8 — Tenant CRUD & Validasi", () => {
     for (const getSite of [getDefaultSiteId, getSportSiteId]) {
       it("extends active booking and tenant atomically, list/detail agree, invoice unchanged", async () => {
         const siteId = await getSite();
-        const tenant = await createTestTenant({ siteId, contractStartDate: start, contractEndDate: oldEnd });
+        const tenant = await createTestTenant({ siteId, contractStartDate: start, contractEndDate: oldEnd, defaultRentAmount: "123456", defaultServiceChargeAmount: "1000", defaultElectricityChargeAmount: "2000", defaultWaterChargeAmount: "3000", defaultOtherChargeAmount: "4000", defaultTrashChargeAmount: "5000", areaName: "QA Area", status: "aktif" });
+        const unit = await createTestUnit({ siteId, unitCode: "QA-WINDOW-" + tenant.id, defaultRentAmount: "123456" });
         const booking = await createTestBooking(tenant.id, { siteId, unitCode: "QA-WINDOW-" + tenant.id, startDate: start, endDate: oldEnd });
         const invoice = await createTestInvoice(tenant.id, booking.id, { siteId });
         const response = await owner.put("/api/tenants/" + tenant.id).set("x-site-id", String(siteId)).send(payload(tenant));
         expect(response.status, JSON.stringify(response.body)).toBe(200);
         expect(response.body.contractEndDate).toBe(newEnd);
+        const [actualTenant] = await db.select().from(tenantsTable).where(eq(tenantsTable.id, tenant.id));
+        expect(actualTenant).toEqual({ ...tenant, contractEndDate: newEnd, updatedAt: actualTenant.updatedAt });
+        const [actualUnit] = await db.select().from(mallUnitsTable).where(eq(mallUnitsTable.id, unit.id));
+        expect(actualUnit).toEqual(unit);
         const list = await owner.get("/api/tenants").set("x-site-id", String(siteId));
         expect(list.body.find((r: { id: number }) => r.id === tenant.id)).toMatchObject({ contractStartDate: start, contractEndDate: newEnd });
         const detail = await owner.get("/api/tenants/" + tenant.id).set("x-site-id", String(siteId));
         expect(detail.body.contractEndDate).toBe(newEnd);
         const [actualBooking] = await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, booking.id));
-        expect(actualBooking).toEqual({ ...booking, endDate: newEnd, updatedAt: actualBooking.updatedAt });
+        expect(actualBooking).toEqual({ ...booking, endDate: newEnd, durationMonths: 7, updatedAt: actualBooking.updatedAt });
         const [actualInvoice] = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.id, invoice.id));
         expect(actualInvoice).toEqual(invoice);
       });

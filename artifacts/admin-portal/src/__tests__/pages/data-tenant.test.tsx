@@ -180,7 +180,7 @@ describe("Fase 1 — Halaman Data Tenant (Frontend)", () => {
   });
 
   it("saves changed contract window with an expected snapshot and refetches the list", async () => {
-    let row = { ...mockTenants[0], contractStartDate: "2026-07-01", contractEndDate: "2026-12-31", contractBookingId: 77 };
+    let row = { ...mockTenants[0], contractStartDate: "2026-07-01", contractEndDate: "2026-12-31", contractBookingId: 77, defaultRentAmount: "123456", defaultServiceChargeAmount: "1000" };
     let requestBody: Record<string, unknown> | undefined;
     vi.mocked(global.fetch).mockImplementation(async (url: string, init?: RequestInit) => {
       const path = String(url);
@@ -202,6 +202,9 @@ describe("Fase 1 — Halaman Data Tenant (Frontend)", () => {
       contractEndDate: "2027-01-31",
       expectedContractWindow: { startDate: "2026-07-01", endDate: "2026-12-31", bookingId: 77 },
     }));
+    expect(requestBody).not.toHaveProperty("defaultRentAmount");
+    expect(requestBody).not.toHaveProperty("defaultServiceChargeAmount");
+    expect(requestBody).not.toHaveProperty("businessName");
     await waitFor(() => expect(screen.queryByRole("button", { name: "Simpan Perubahan" })).not.toBeInTheDocument());
     expect(await screen.findByText(/31 Jan 2027/)).toBeInTheDocument();
   });

@@ -8,6 +8,7 @@ import {
 import { eq, asc, desc, and, inArray, sql } from "drizzle-orm";
 import { requireAnyRole } from "../middlewares/auth";
 import { logAudit } from "../lib/audit";
+import { countContractBillingPeriods } from "../lib/auto-invoice";
 import { sseBroker } from "../lib/sse-broker";
 import { isAllowedPublicStorageUrl } from "../lib/supabase-storage";
 import { siteScope, newRecordSite, retainsRecordSite, isConcreteSite, parseTenantIds } from "../lib/tenant-site-scope";
@@ -263,14 +264,15 @@ router.put("/tenants/:id", async (req, res) => {
     res.status(400).json({ error: "ID tidak valid" });
     return;
   }
-  const parsed = insertTenantSchema.safeParse(req.body);
+  const hasDates = req.body?.contractStartDate !== undefined || req.body?.contractEndDate !== undefined;
+  const parsed = (hasDates ? insertTenantSchema.partial() : insertTenantSchema).safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.message });
     return;
   }
   try {
     const condition = and(eq(tenantsTable.id, id), siteScope(tenantsTable.siteId, req.siteId));
-    const { siteId: _siteId, companyId: _companyId, ...changes } = parsed.data;
+    const changes = Object.fromEntries(Object.entries(parsed.data).filter(([key]) => key !== "siteId" && key !== "companyId" && Object.hasOwn(req.body, key))) as Partial<typeof parsed.data>;
     const writesDates = changes.contractStartDate !== undefined || changes.contractEndDate !== undefined;
     const { before, tenant, bookingChange } = await db.transaction(async (tx) => {
       const [scope] = await tx.select({ siteId: tenantsTable.siteId }).from(tenantsTable).where(condition);
@@ -327,7 +329,7 @@ router.put("/tenants/:id", async (req, res) => {
             throw new ContractWindowError(409, "Unit sudah dibooking pada periode yang sama");
           }
           const [updatedBooking] = await tx.update(tenantBookingsTable)
-            .set({ startDate, endDate, updatedAt: new Date() })
+            .set({ startDate, endDate, durationMonths: countContractBillingPeriods(startDate, endDate), updatedAt: new Date() })
             .where(and(eq(tenantBookingsTable.id, booking.id), eq(tenantBookingsTable.tenantId, id), eq(tenantBookingsTable.siteId, siteId)))
             .returning({ id: tenantBookingsTable.id });
           if (!updatedBooking) throw new ContractWindowError(409, "Booking berubah; muat ulang data tenant");
@@ -347,7 +349,7 @@ router.put("/tenants/:id", async (req, res) => {
 
     // Sync harga sewa ke mall_units jika defaultRentAmount berubah
     const oldRent = Number(before?.defaultRentAmount ?? 0);
-    const newRent = Number(parsed.data.defaultRentAmount ?? 0);
+    const newRent = Number(changes.defaultRentAmount ?? 0);
     if (isConcreteSite(tenant.siteId) && newRent > 0 && newRent !== oldRent) {
       try {
         const syncedUnitCodes = new Set<string>();
