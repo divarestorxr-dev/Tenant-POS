@@ -4,7 +4,7 @@ import { tenantBookingsTable, tenantInvoicesTable, tenantsTable } from "@workspa
 import { asc, eq } from "drizzle-orm";
 import { cleanupAll, createTestBooking, createTestInvoice, createTestTenant, getDefaultSiteId, getSportSiteId } from "./helpers/factory";
 import { makeAuthAgent } from "./helpers/agent";
-import { countContractBillingPeriods, createAllInvoicesForBooking } from "../lib/auto-invoice";
+import { countContractBillingPeriods, createAllInvoicesForBooking, findUncoveredInvoicePeriods } from "../lib/auto-invoice";
 
 let owner: Awaited<ReturnType<typeof makeAuthAgent>>;
 beforeAll(async () => { owner = await makeAuthAgent("owner"); });
@@ -12,7 +12,7 @@ afterAll(cleanupAll);
 
 async function fixture(siteId: number, endDate = "2027-03-31") {
   const tenant = await createTestTenant({ siteId, contractStartDate: "2027-01-01", contractEndDate: endDate });
-  const booking = await createTestBooking(tenant.id, { siteId, unitCode: "QA104-" + tenant.id, startDate: "2027-01-01", endDate });
+  const booking = await createTestBooking(tenant.id, { siteId, unitCode: "QA104-" + tenant.id, startDate: "2027-01-01", endDate, durationMonths: countContractBillingPeriods("2027-01-01", endDate) });
   return { tenant, booking, siteId };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -37,7 +37,7 @@ async function generate(f: Fixture) {
   return createAllInvoicesForBooking({
     bookingId: booking.id, siteId: f.siteId, tenantId: f.tenant.id, unitCode: booking.unitCode,
     rentAmount: Number(booking.rentAmount), startDate, endDate,
-    durationMonths: countContractBillingPeriods(startDate, endDate),
+    durationMonths: Math.min(booking.durationMonths!, countContractBillingPeriods(startDate, endDate)),
   });
 }
 
@@ -65,6 +65,8 @@ describe("contract edit and automatic invoice periods", () => {
     const f = await fixture(await getDefaultSiteId(), "2027-01-31");
     const old = await existingInvoice(f);
     await change(f, undefined, "2027-03-31");
+    const [updated] = await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, f.booking.id));
+    expect(updated.durationMonths).toBe(3);
     expect(await invoices(f)).toEqual([old]);
     expect(await generate(f)).toHaveLength(2);
     expect(await generate(f)).toHaveLength(0);
@@ -87,14 +89,18 @@ describe("contract edit and automatic invoice periods", () => {
       ["2027-01-01", "2027-01-31"], ["2027-02-15", "2027-03-14"], ["2027-03-15", "2027-03-31"],
     ]);
     expect(await generate(f)).toHaveLength(0);
+    expect(await findUncoveredInvoicePeriods(f.booking.id, "2027-01-15", "2027-03-31")).toEqual([{ startDate: "2027-02-01", endDate: "2027-02-14" }]);
   });
 
   it("clamps newly generated periods to the shortened contract end", async () => {
     const f = await fixture(await getDefaultSiteId());
     await change(f, undefined, "2027-02-10");
+    const [updated] = await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, f.booking.id));
+    expect(updated.durationMonths).toBe(2);
     expect(await generate(f)).toHaveLength(2);
     expect((await invoices(f)).map(r => [r.periodStart, r.periodEnd])).toEqual([
       ["2027-01-01", "2027-01-31"], ["2027-02-01", "2027-02-10"],
     ]);
+    expect(await findUncoveredInvoicePeriods(f.booking.id, "2027-01-01", "2027-02-10")).toEqual([]);
   });
 });

@@ -141,7 +141,7 @@ describe("Fase 1+8 — Tenant CRUD & Validasi", () => {
         const detail = await owner.get("/api/tenants/" + tenant.id).set("x-site-id", String(siteId));
         expect(detail.body.contractEndDate).toBe(newEnd);
         const [actualBooking] = await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, booking.id));
-        expect(actualBooking).toEqual({ ...booking, endDate: newEnd, updatedAt: actualBooking.updatedAt });
+        expect(actualBooking).toEqual({ ...booking, endDate: newEnd, durationMonths: 7, updatedAt: actualBooking.updatedAt });
         const [actualInvoice] = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.id, invoice.id));
         expect(actualInvoice).toEqual(invoice);
       });
