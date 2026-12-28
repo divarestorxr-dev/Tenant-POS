@@ -123,6 +123,41 @@ export function countContractBillingPeriods(startDate: string, endDate: string):
   return count;
 }
 
+export type InvoiceCoverageGap = { startDate: string; endDate: string };
+
+// Read-only reconciliation: do not auto-charge partial periods without a billing rule.
+export async function findUncoveredInvoicePeriods(
+  bookingId: number, startDate: string, endDate: string,
+): Promise<InvoiceCoverageGap[]> {
+  const start = new Date(startDate + "T00:00:00Z").getTime();
+  const end = new Date(endDate + "T00:00:00Z").getTime();
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return [];
+  const day = 86400000;
+  const result = await db.execute(sql`
+    SELECT period_start, period_end FROM tenant_invoices
+    WHERE booking_id = ${bookingId} AND status <> 'cancelled'
+      AND period_start IS NOT NULL AND period_end IS NOT NULL
+      AND period_start <= ${endDate}::date AND period_end >= ${startDate}::date
+    ORDER BY period_start, period_end
+  `);
+  const rows = (result as unknown as { rows: { period_start: string; period_end: string }[] }).rows;
+  let cursor = start;
+  const gaps: InvoiceCoverageGap[] = [];
+  const append = (a: number, b: number) => {
+    if (a <= b) gaps.push({ startDate: toDateStr(new Date(a)), endDate: toDateStr(new Date(b)) });
+  };
+  for (const row of rows) {
+    const a = Math.max(start, new Date(row.period_start + "T00:00:00Z").getTime());
+    const b = Math.min(end, new Date(row.period_end + "T00:00:00Z").getTime());
+    if (!Number.isFinite(a) || !Number.isFinite(b) || b < a || b < cursor) continue;
+    append(cursor, a - day);
+    cursor = Math.max(cursor, b + day);
+    if (cursor > end) break;
+  }
+  append(cursor, end);
+  return gaps;
+}
+
 async function insertOneInvoice(opts: {
   siteId: number;
   tenantId: number;
@@ -344,6 +379,17 @@ export async function createAllInvoicesForBooking(opts: {
     await syncBookingFromInvoices(db, bookingId, now);
   } catch (err) {
     logger.warn({ err, bookingId }, "[auto-invoice] Gagal sinkron total booking dari invoice");
+  }
+
+  if (opts.endDate) {
+    try {
+      const gaps = await findUncoveredInvoicePeriods(bookingId, startDate, opts.endDate);
+      if (gaps.length) {
+        logger.warn({ bookingId, gaps }, "[auto-invoice] Periode belum tertagih; perlu rekonsiliasi manual tanpa mengubah invoice historis");
+      }
+    } catch (err) {
+      logger.warn({ err, bookingId }, "[auto-invoice] Pemeriksaan cakupan invoice gagal; perlu rekonsiliasi manual");
+    }
   }
 
   logger.info(`[auto-invoice] Selesai: ${createdIds.length} invoice dibuat untuk bookingId=${bookingId} (${durationMonths} bulan)`);
