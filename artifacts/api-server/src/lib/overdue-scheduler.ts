@@ -114,7 +114,7 @@ export async function reconcileScheduledWaDeliveries(): Promise<{ sent: number; 
     }
     const confirmed = status === "sent" || status === "delivered" || status === "read";
     const updated = await db.update(waLogsTable).set({
-      status: confirmed ? "sent" : "failed",
+      status: confirmed ? status : "failed",
       errorMessage: confirmed ? `gateway:${messageId}` : `gateway_failed:${messageId}`,
     }).where(and(eq(waLogsTable.id, log.id), eq(waLogsTable.status, "queued")))
       .returning({ id: waLogsTable.id });
@@ -438,8 +438,8 @@ function formatPeriodLabel(
 
 /**
  * Buat invoice bulanan untuk semua booking aktif yang belum punya invoice bulan ini.
- * Fungsi ini idempotent — aman dipanggil setiap hari karena createAllInvoicesForBooking
- * menggunakan ON CONFLICT DO NOTHING (tidak duplikat invoice yang sudah ada).
+ * Fungsi ini idempotent — generator mengunci booking saat memeriksa dan
+ * menyimpan periode tagihan, serta melewati invoice yang sudah ada.
  * @returns Jumlah invoice baru yang berhasil dibuat.
  */
 async function runMonthlyInvoiceGeneration(): Promise<number> {
@@ -616,6 +616,7 @@ export async function runInvoiceNotificationCheck(): Promise<number> {
 
     try {
       const result = await sendInvoiceNotification({
+        billingScope: { tenantId: invoice.tenantId, siteId: invoice.siteId, invoiceId: invoice.id },
         ownerName: invoice.ownerName,
         businessName: invoice.businessName,
         invoiceNumber: invoice.invoiceNumber,
@@ -816,6 +817,7 @@ export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: 
 
     try {
       const result = await sendDueReminder({
+        billingScope: { tenantId: invoice.tenantId, siteId: invoice.siteId, invoiceId: invoice.id },
         ownerName: invoice.ownerName,
         businessName: invoice.businessName,
         invoiceNumber: invoice.invoiceNumber,
@@ -1000,6 +1002,7 @@ export async function runOverdueCheck(): Promise<number> {
 
     try {
       const result = await sendOverdueReminder({
+        billingScope: { tenantId: invoice.tenantId, siteId: invoice.siteId, invoiceId: invoice.id },
         ownerName: invoice.ownerName,
         businessName: invoice.businessName,
         invoiceNumber: invoice.invoiceNumber,

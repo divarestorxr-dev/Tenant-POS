@@ -4,7 +4,7 @@ import crypto from "crypto";
 import path from "path";
 import { requireAuth } from "../middlewares/auth";
 import { uploadRateLimiter } from "../middlewares/rate-limit";
-import { uploadToStorage } from "../lib/supabase-storage";
+import { uploadToStorage, getStoragePrivateUrl } from "../lib/supabase-storage";
 
 const LOGO_ALLOWED_MIME = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"]);
 const DOC_ALLOWED_MIME = new Set(["application/pdf", "image/jpeg", "image/jpg", "image/png", "image/webp"]);
@@ -139,13 +139,14 @@ router.post("/uploads/contract-document", uploadRateLimiter, requireAuth, async 
   try {
     const ext = path.extname(req.file.originalname).toLowerCase() || ".pdf";
     const filename = `${crypto.randomUUID()}${ext}`;
-    const url = await uploadToStorage(
+    await uploadToStorage(
       "contract-docs",
       filename,
       req.file.buffer,
       req.file.mimetype,
+      false,
     );
-    res.json({ url });
+    res.json({ url: getStoragePrivateUrl("contract-docs", filename) });
   } catch (err) {
     req.log?.error(err, "Upload contract document gagal");
     res.status(500).json({ error: "Gagal menyimpan file ke storage" });
@@ -176,13 +177,13 @@ router.post("/uploads/expense-receipt", uploadRateLimiter, requireAuth, async (r
     const ext = path.extname(req.file.originalname).toLowerCase() || ".jpg";
     const filename = `expense-${crypto.randomUUID()}${ext}`;
 
-    const [url, ocr] = await Promise.all([
-      uploadToStorage("expense-receipts", filename, req.file.buffer, req.file.mimetype),
+    const [, ocr] = await Promise.all([
+      uploadToStorage("expense-receipts", filename, req.file.buffer, req.file.mimetype, false),
       extractAmountFromFile(req.file.buffer, req.file.mimetype),
     ]);
 
     res.json({
-      url,
+      url: getStoragePrivateUrl("expense-receipts", filename),
       extractedAmount: ocr.extractedAmount,
       confidence: ocr.confidence,
       rawText: ocr.rawText.slice(0, 500),

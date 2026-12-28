@@ -6,6 +6,7 @@ import { z } from "zod";
 import { logAudit } from "../lib/audit";
 import { requireAnyRole } from "../middlewares/auth";
 import { logger } from "../lib/logger";
+import { getStorageObjectPath, getStoragePrivateUrl } from "../lib/supabase-storage";
 
 const router: IRouter = Router();
 
@@ -22,7 +23,11 @@ const expenseSchema = z.object({
   amount: z.number().positive("Nominal harus lebih dari 0"),
   paymentMethod: z.enum(VALID_METHODS).default("cash"),
   paidAt: z.string().datetime().optional().nullable(),
-  receiptUrl: z.string().url().optional().nullable(),
+  receiptUrl: z.string().max(2048).refine((value) =>
+    /^https:\/\//i.test(value) || /^http:\/\//i.test(value) ||
+    /^\/api\/storage\/private\/expense-receipts\?path=/.test(value),
+    "URL bukti pengeluaran tidak valid",
+  ).optional().nullable(),
   notes: z.string().max(1000).optional().nullable(),
 });
 
@@ -238,9 +243,19 @@ router.get("/operational-expenses", async (req, res) => {
       .limit(limit)
       .offset(offset);
 
+    const safeRows = rows.map((row) => {
+      const receiptPath = row.receiptUrl
+        ? getStorageObjectPath(row.receiptUrl, "expense-receipts")
+        : null;
+      return {
+        ...row,
+        receiptUrl: receiptPath ? getStoragePrivateUrl("expense-receipts", receiptPath) : row.receiptUrl,
+      };
+    });
+
     res.json({
       success: true,
-      data: rows,
+      data: safeRows,
       summary: {
         totalRecords: countRow?.total ?? 0,
         totalAmount: countRow?.totalAmount ?? "0",
@@ -362,8 +377,12 @@ router.post("/operational-expenses", requireAnyRole("owner", "admin", "finance")
   }
 
   const ctxSiteId = (req as unknown as { siteId?: number }).siteId;
-  const rawUserId = (req as unknown as { user?: { id?: unknown } }).user?.id;
-  const userId = rawUserId == null ? null : String(rawUserId);
+  // created_by references users.id, not the OAuth provider subject.
+  const userId = req.user?.dbId;
+  if (!userId) {
+    res.status(401).json({ error: "Identitas pengguna internal tidak tersedia. Silakan login kembali." });
+    return;
+  }
   const data = parsed.data;
 
   const effectiveSiteId = ctxSiteId ?? data.siteId ?? null;

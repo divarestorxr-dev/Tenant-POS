@@ -564,6 +564,7 @@ router.post("/consolidated-invoices/:id/send-wa", async (req, res) => {
     const companyName = await getSiteCompanyName(header.siteId);
 
     const result = await sendConsolidatedInvoiceNotification({
+      billingScope: { tenantId: header.tenantId, siteId: header.siteId },
       phone: header.tenantPhone,
       ownerName: header.tenantOwner,
       businessName: header.tenantName,
@@ -589,7 +590,7 @@ router.post("/consolidated-invoices/:id/send-wa", async (req, res) => {
       return;
     }
 
-    res.json({ ok: true, pending: result.pending ?? false });
+    res.json({ ok: true, pending: result.pending ?? false, skipped: result.skipped ?? false, message: result.error });
   } catch (err) {
     req.log.error(err, "Gagal kirim WA consolidated invoice");
     res.status(500).json({ error: "Gagal mengirim WhatsApp" });

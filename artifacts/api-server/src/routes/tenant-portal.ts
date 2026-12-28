@@ -147,8 +147,12 @@ router.get("/payments/:id/proof", async (req, res) => {
     return;
   }
 
-  const bucket = getPaymentProofBucket();
-  const filePath = getStorageObjectPath(storedUrl, bucket);
+  const proofBuckets = [...new Set([getPaymentProofBucket(), "expense-receipts"] )];
+  const matchedProof = proofBuckets
+    .map((candidate) => ({ bucket: candidate, filePath: getStorageObjectPath(storedUrl, candidate) }))
+    .find((candidate) => candidate.filePath !== null);
+  const bucket = matchedProof?.bucket ?? getPaymentProofBucket();
+  const filePath = matchedProof?.filePath ?? null;
   if (!filePath) {
     res.status(422).json({
       error: `Lokasi bukti pembayaran tidak cocok dengan bucket "${bucket}"`,

@@ -1,0 +1,31 @@
+# DEV-only overlay: API stays isolated; only secret-free relay has egress.
+services:
+  api:
+    extra_hosts:
+      - "www.googleapis.com:${TENANT_POS_GOOGLE_RELAY_IPV4:?reviewed unused private address required}"
+  google-tls-relay:
+    image: node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402
+    command: ["node", "/opt/relay.mjs"]
+    user: "21951:21951"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    mem_limit: 96m
+    cpus: 0.20
+    pids_limit: 30
+    environment:
+      APP_ENV: development
+      TENANT_POS_GOOGLE_RELAY_IPV4: "${TENANT_POS_GOOGLE_RELAY_IPV4:?required}"
+    volumes:
+      - "${TENANT_POS_GOOGLE_RELAY_SOURCE:?absolute reviewed source required}:/opt/relay.mjs:ro"
+    networks:
+      isolated:
+        ipv4_address: "${TENANT_POS_GOOGLE_RELAY_IPV4:?required}"
+      google-relay-egress: {}
+networks:
+  isolated:
+    name: tenant-pos-dev-isolated
+    external: true
+  google-relay-egress:
+    driver: bridge

@@ -1,6 +1,6 @@
 import React from "react";
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import { renderWithProviders, withUser } from "@/test/render-utils";
 import { SiteProvider, useSite } from "@/contexts/site-context";
 
@@ -53,6 +53,12 @@ function setupMock(invoices = mockInvoices) {
     }
     if (String(url).includes("/api/sites")) {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(sites) } as Response);
+    }
+    if (String(url).includes("/payment-link")) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+        link: "https://tenant-pos-dev.example.test/bayar/synthetic-test-link",
+        invoiceNumber: mockInvoices[0].invoiceNumber,
+      }) } as Response);
     }
     if (String(url).includes("/api/tenant-invoices") || String(url).includes("/api/tenants")) {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(invoices) } as Response);
@@ -213,6 +219,39 @@ describe("Fase 3 — Halaman Invoice Tenant (Frontend)", () => {
   });
 
 
+  it("allows guarded cancellation of an unpaid future invoice via POST rather than deletion", async () => {
+    const future = { ...mockInvoices[0], id: 401, invoiceNumber: "INV-FUTURE-CANCEL-001", periodStart: "2099-10-01", periodEnd: "2099-10-31", status: "unpaid", paidAmount: "0" };
+    setupMock([future]);
+    const TenantInvoices = (await import("@/pages/tenant-invoices")).default;
+    renderInvoicePage(TenantInvoices);
+    const row = within((await screen.findByText(future.invoiceNumber)).closest("tr")!);
+    expect(row.getByText("Akan Datang")).toBeInTheDocument();
+    expect(row.queryByRole("button", { name: "Bayar", exact: true })).not.toBeInTheDocument();
+    expect(row.queryByRole("button", { name: "Kirim Link", exact: true })).not.toBeInTheDocument();
+    expect(row.queryByRole("button", { name: "Salin Link", exact: true })).not.toBeInTheDocument();
+    fireEvent.click(row.getByRole("button", { name: "Batalkan", exact: true }));
+    const dialog = await screen.findByRole("dialog", { name: "Batalkan Invoice" });
+    expect(within(dialog).getByText(future.invoiceNumber)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Ya, Batalkan" }));
+    await waitFor(() => expect(vi.mocked(global.fetch).mock.calls.some(([url, options]) => String(url).endsWith("/api/tenant-invoices/401/cancel") && options?.method === "POST")).toBe(true));
+    expect(vi.mocked(global.fetch).mock.calls.some(([, options]) => options?.method === "DELETE")).toBe(false);
+  });
+
+  it("does not expose cancellation for paid, partially paid, or cancelled invoices", async () => {
+    const invoices = [
+      { ...mockInvoices[1], id: 402, invoiceNumber: "INV-PAID-GUARD" },
+      { ...mockInvoices[0], id: 403, invoiceNumber: "INV-PARTIAL-GUARD", status: "partial", paidAmount: "1000000" },
+      { ...mockInvoices[0], id: 404, invoiceNumber: "INV-CANCELLED-GUARD", status: "cancelled" },
+    ];
+    setupMock(invoices);
+    const TenantInvoices = (await import("@/pages/tenant-invoices")).default;
+    renderInvoicePage(TenantInvoices);
+    for (const invoice of invoices) {
+      const row = within((await screen.findByText(invoice.invoiceNumber)).closest("tr")!);
+      expect(row.queryByRole("button", { name: "Batalkan", exact: true })).not.toBeInTheDocument();
+    }
+  });
+
   it("invoice cancelled ditampilkan sebagai bukan piutang walau nilai historis outstanding masih tersimpan", async () => {
     const invoices = [{
       ...mockInvoices[0],
@@ -230,6 +269,60 @@ describe("Fase 3 — Halaman Invoice Tenant (Frontend)", () => {
 
     expect(await screen.findByText("Tidak menjadi piutang")).toBeInTheDocument();
     expect(screen.getByText("Dibatalkan")).toBeInTheDocument();
+  });
+
+
+  it("provides a direct payment-page link without requiring clipboard access", async () => {
+    setupMock();
+    const TenantInvoices = (await import("@/pages/tenant-invoices")).default;
+    renderInvoicePage(TenantInvoices);
+    fireEvent.click(await screen.findByRole("button", { name: "Salin Link" }));
+    const dialog = await screen.findByRole("dialog", { name: "Link Pembayaran Tenant" });
+    const link = within(dialog).getByRole("link", { name: "Buka Halaman Pembayaran" });
+    expect(link).toHaveAttribute("href", "https://tenant-pos-dev.example.test/bayar/synthetic-test-link");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("does not show copy success when clipboard rejects and keeps the direct link available", async () => {
+    setupMock();
+    const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn().mockRejectedValue(new Error("Clipboard unavailable"));
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      const TenantInvoices = (await import("@/pages/tenant-invoices")).default;
+      renderInvoicePage(TenantInvoices);
+      fireEvent.click(await screen.findByRole("button", { name: "Salin Link" }));
+      const dialog = await screen.findByRole("dialog", { name: "Link Pembayaran Tenant" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Salin Link" }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("https://tenant-pos-dev.example.test/bayar/synthetic-test-link"));
+      await waitFor(() => expect(within(dialog).queryByText("Link berhasil disalin ke clipboard!")).not.toBeInTheDocument());
+      expect(within(dialog).getByRole("link", { name: "Buka Halaman Pembayaran" })).toBeInTheDocument();
+    } finally {
+      if (previous) Object.defineProperty(navigator, "clipboard", previous);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("only reports clipboard success after writeText resolves", async () => {
+    setupMock();
+    const previous = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    let resolveCopy!: () => void;
+    const writeText = vi.fn(() => new Promise<void>(resolve => { resolveCopy = resolve; }));
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      const TenantInvoices = (await import("@/pages/tenant-invoices")).default;
+      renderInvoicePage(TenantInvoices);
+      fireEvent.click(await screen.findByRole("button", { name: "Salin Link" }));
+      const dialog = await screen.findByRole("dialog", { name: "Link Pembayaran Tenant" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Salin Link" }));
+      expect(within(dialog).queryByText("Link berhasil disalin ke clipboard!")).not.toBeInTheDocument();
+      resolveCopy();
+      expect(await within(dialog).findByText("Link berhasil disalin ke clipboard!")).toBeInTheDocument();
+    } finally {
+      if (previous) Object.defineProperty(navigator, "clipboard", previous);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 
 });

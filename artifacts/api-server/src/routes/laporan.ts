@@ -788,6 +788,7 @@ router.get("/laporan/rekap-tenant", async (req, res) => {
           COUNT(*) FILTER (WHERE status IN ('unpaid','partial'))::int AS unpaid_count
         FROM tenant_invoices ti
         WHERE ti.tenant_id = t.id
+          AND ti.status NOT IN ('cancelled', 'draft')
       ) inv ON true
       LEFT JOIN LATERAL (
         SELECT MAX(paid_at) AS last_paid_at, (ARRAY_AGG(amount ORDER BY paid_at DESC))[1] AS last_paid_amount

@@ -13,7 +13,8 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, apiFetchJson } from "@/lib/api";
+import { useSite } from "@/contexts/site-context";
 
 const API = (import.meta.env.BASE_URL ?? "/").replace(/\/$/, "") + "/api";
 
@@ -322,13 +323,21 @@ function ActionButtons({
         body: JSON.stringify({}),
       });
       if (!r.ok) { const e = await r.json(); throw new Error(e.error ?? "Gagal sinkronisasi"); }
-      return r.json() as Promise<{ success: boolean; newRows: number; totalRows: number; skipped: number; autoMatched: number }>;
+      return r.json() as Promise<{ success: boolean; newRows: number; totalRows: number; skipped: number; autoMatched: number; matchingFailed?: number; error?: string }>;
     },
     onSuccess: (data) => {
-      toast({
-        title: "Sinkronisasi berhasil",
-        description: `${data.newRows} baris baru diimpor (${data.skipped} dilewati, ${data.autoMatched} auto-matched).`,
-      });
+      if (!data.success) {
+        toast({
+          title: "Sinkronisasi belum selesai",
+          description: data.error ?? `${data.newRows} baris baru tersimpan; pencocokan ${data.matchingFailed ?? 0} mutasi gagal.`,
+          variant: "destructive",
+        });
+      } else {
+        toast({
+          title: "Sinkronisasi berhasil",
+          description: `${data.newRows} baris baru diimpor (${data.skipped} dilewati, ${data.autoMatched} auto-matched).`,
+        });
+      }
       qc.invalidateQueries({ queryKey: ["bank-mutations"] });
       qc.invalidateQueries({ queryKey: ["bank-kpi"] });
       qc.invalidateQueries({ queryKey: ["bank-rekon-sync-config"] });
@@ -394,9 +403,16 @@ function ActionButtons({
 // ─── KPI Cards ────────────────────────────────────────────────────────────────
 
 function KpiCards() {
-  const { data, isLoading } = useQuery<KPI>({
-    queryKey: ["bank-kpi"],
-    queryFn: () => apiFetch("/api/bank-reconciliation/kpi").then((r) => r.json()),
+  const { activeSite } = useSite();
+  const { data, isLoading, isError } = useQuery<KPI>({
+    queryKey: ["bank-kpi", activeSite?.code],
+    queryFn: async () => {
+      const result = await apiFetchJson<KPI>("/api/bank-reconciliation/kpi");
+      if (!result?.mutations || !Number.isFinite(result.mutations.total)) {
+        throw new Error("Format ringkasan mutasi tidak valid");
+      }
+      return result;
+    },
     staleTime: 30_000,
   });
 
@@ -413,6 +429,10 @@ function KpiCards() {
         ))}
       </div>
     );
+  }
+
+  if (isError) {
+    return <p role="alert" className="text-sm text-destructive">Gagal memuat ringkasan mutasi bank.</p>;
   }
 
   const m = data?.mutations;
@@ -444,6 +464,7 @@ function KpiCards() {
 // ─── Mutations Table ──────────────────────────────────────────────────────────
 
 function MutationsTable() {
+  const { activeSite } = useSite();
   const [statusFilter, setStatusFilter] = useState("all");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
@@ -453,9 +474,15 @@ function MutationsTable() {
   if (dateFrom) params.set("dateFrom", dateFrom);
   if (dateTo) params.set("dateTo", dateTo);
 
-  const { data: mutations, isLoading, refetch } = useQuery<Mutation[]>({
-    queryKey: ["bank-mutations", statusFilter, dateFrom, dateTo],
-    queryFn: () => apiFetch(`/api/bank-reconciliation/mutations?${params}`).then((r) => r.json()),
+  const { data: mutations, isLoading, isError, refetch } = useQuery<Mutation[]>({
+    queryKey: ["bank-mutations", activeSite?.code, statusFilter, dateFrom, dateTo],
+    queryFn: async () => {
+      const result = await apiFetchJson<unknown>(`/api/bank-reconciliation/mutations?${params}`);
+      if (!Array.isArray(result)) {
+        throw new Error("Format daftar mutasi tidak valid");
+      }
+      return result as Mutation[];
+    },
     staleTime: 15_000,
   });
 
@@ -506,6 +533,10 @@ function MutationsTable() {
         {isLoading ? (
           <div className="flex items-center justify-center py-12 text-muted-foreground gap-2">
             <Loader2 className="h-5 w-5 animate-spin" /> Memuat mutasi…
+          </div>
+        ) : isError ? (
+          <div role="alert" className="text-center py-12 text-destructive">
+            <p className="text-sm">Gagal memuat mutasi bank. Pilih lokasi yang valid atau coba Refresh.</p>
           </div>
         ) : !mutations || mutations.length === 0 ? (
           <div className="text-center py-12 text-muted-foreground">

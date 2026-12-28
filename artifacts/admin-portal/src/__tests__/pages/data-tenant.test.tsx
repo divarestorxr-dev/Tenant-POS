@@ -1,6 +1,6 @@
 import React from "react";
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { renderWithProviders, withUser, mockFetchResponse } from "@/test/render-utils";
 
 const { mockUseSite } = vi.hoisted(() => ({
@@ -154,6 +154,59 @@ describe("Fase 1 — Halaman Data Tenant (Frontend)", () => {
     const DataTenant = (await import("@/pages/data-tenant")).default;
     renderWithProviders(<DataTenant />, { user: withUser() });
     expect(await screen.findByText("Rp 2.500.000")).toBeInTheDocument();
+  });
+
+  it("requires a concrete location before adding a tenant in Owner ALL mode", async () => {
+    const previousSite = mockUseSite();
+    mockUseSite.mockReturnValue({
+      ...previousSite,
+      activeSite: { id: 0, code: "ALL", name: "Semua", type: "all", status: "active" },
+      activeSiteId: 0,
+    });
+    try {
+      vi.mocked(global.fetch).mockImplementation((url: string) => {
+        if (String(url).includes("/api/auth/me")) {
+          return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(withUser()) } as Response);
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve([]) } as Response);
+      });
+      const DataTenant = (await import("@/pages/data-tenant")).default;
+      renderWithProviders(<DataTenant />, { user: withUser() });
+      expect(await screen.findByRole("button", { name: "Tambah Tenant" })).toBeDisabled();
+      expect(screen.getByText("Pilih lokasi spesifik sebelum menambah tenant.")).toBeInTheDocument();
+    } finally {
+      mockUseSite.mockReturnValue(previousSite);
+    }
+  });
+
+  it("saves changed contract window with an expected snapshot and refetches the list", async () => {
+    let row = { ...mockTenants[0], contractStartDate: "2026-07-01", contractEndDate: "2026-12-31", contractBookingId: 77, defaultRentAmount: "123456", defaultServiceChargeAmount: "1000" };
+    let requestBody: Record<string, unknown> | undefined;
+    vi.mocked(global.fetch).mockImplementation(async (url: string, init?: RequestInit) => {
+      const path = String(url);
+      if (path.includes("/api/auth/me")) return { ok: true, status: 200, json: async () => withUser() } as Response;
+      if (path.includes("/api/tenants/1") && init?.method === "PUT") {
+        requestBody = JSON.parse(String(init.body));
+        row = { ...row, contractEndDate: String(requestBody?.contractEndDate) };
+        return { ok: true, status: 200, json: async () => row } as Response;
+      }
+      return { ok: true, status: 200, json: async () => path.includes("/api/tenants") ? [row] : [] } as Response;
+    });
+    const DataTenant = (await import("@/pages/data-tenant")).default;
+    renderWithProviders(<DataTenant />, { user: withUser() });
+    await screen.findByText("Toko Maju");
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit" })[0]);
+    fireEvent.change(screen.getByLabelText("Tanggal Selesai Kontrak"), { target: { value: "2027-01-31" } });
+    fireEvent.click(screen.getByRole("button", { name: "Simpan Perubahan" }));
+    await waitFor(() => expect(requestBody).toMatchObject({
+      contractEndDate: "2027-01-31",
+      expectedContractWindow: { startDate: "2026-07-01", endDate: "2026-12-31", bookingId: 77 },
+    }));
+    expect(requestBody).not.toHaveProperty("defaultRentAmount");
+    expect(requestBody).not.toHaveProperty("defaultServiceChargeAmount");
+    expect(requestBody).not.toHaveProperty("businessName");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Simpan Perubahan" })).not.toBeInTheDocument());
+    expect(await screen.findByText(/31 Jan 2027/)).toBeInTheDocument();
   });
 
 });

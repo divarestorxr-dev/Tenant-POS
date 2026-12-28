@@ -22,6 +22,7 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { apiFetch } from "@/lib/api";
+import { OwnerNotificationContactPanel } from "@/components/owner-notification-contact";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -1373,6 +1374,7 @@ export default function SettingsPage() {
 
       {/* Panel WhatsApp — di luar form karena punya state/action sendiri */}
       <WhatsAppPanel />
+      <OwnerNotificationContactPanel />
 
       {/* Zona Bahaya — hanya Pemilik yang bisa akses halaman ini */}
       <ResetTransactionsPanel />

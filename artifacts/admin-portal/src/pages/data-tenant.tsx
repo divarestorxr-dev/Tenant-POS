@@ -91,6 +91,7 @@ type Tenant = {
   defaultTrashChargeAmount: string | null;
   contractStartDate: string | null;
   contractEndDate: string | null;
+  contractBookingId?: number | null;
   createdAt: string;
   updatedAt: string;
   totalOutstanding: number;
@@ -102,11 +103,12 @@ function getContractInfo(endDate: string | null | undefined): {
   bgClass: string;
 } {
   if (!endDate) return { label: "—", colorClass: "text-muted-foreground", bgClass: "" };
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const end = new Date(endDate);
-  end.setHours(0, 0, 0, 0);
-  const diffDays = Math.round((end.getTime() - today.getTime()) / 86_400_000);
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jakarta", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const part = (type: string) => parts.find(p => p.type === type)?.value;
+  const today = Date.parse(`${part("year")}-${part("month")}-${part("day")}T00:00:00Z`);
+  const end = Date.parse(endDate + "T00:00:00Z");
+  if (!Number.isFinite(end)) return { label: "—", colorClass: "text-muted-foreground", bgClass: "" };
+  const diffDays = Math.round((end - today) / 86_400_000);
   if (diffDays < 0) return { label: "Berakhir", colorClass: "text-red-700", bgClass: "bg-red-50 border-red-200" };
   if (diffDays === 0) return { label: "Hari ini", colorClass: "text-red-700", bgClass: "bg-red-50 border-red-200" };
   if (diffDays <= 30) return { label: `${diffDays} hari`, colorClass: "text-orange-700", bgClass: "bg-orange-50 border-orange-200" };
@@ -256,11 +258,11 @@ async function createTenant(data: TenantForm): Promise<Tenant> {
   return res.json() as Promise<Tenant>;
 }
 
-async function updateTenant(id: number, data: TenantForm): Promise<Tenant> {
+async function updateTenant(id: number, data: Partial<TenantForm> & { expectedContractWindow?: { startDate: string | null; endDate: string | null; bookingId: number | null } }, siteId: number | null): Promise<Tenant> {
   const res = await apiFetch(`${BASE}/api/tenants/${id}`, {
     method: "PUT",
     credentials: "include",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...siteRequestHeaders(siteId) },
     body: JSON.stringify(data),
   });
   if (!res.ok) {
@@ -341,7 +343,7 @@ async function previewFromSheet(spreadsheetId: string, sheetName: string): Promi
   return res.json() as Promise<{ tenants: PreviewTenantRow[]; totalRows: number }>;
 }
 
-async function importFromSheet(spreadsheetId: string, sheetName: string, mode: "upsert" | "insert_only"): Promise<{ inserted: number; updated: number; skipped: number; totalRows: number }> {
+async function importFromSheet(spreadsheetId: string, sheetName: string, mode: "upsert" | "insert_only"): Promise<{ inserted: number; updated: number; skipped: number; totalRows: number; protectedContractDates?: number }> {
   const res = await apiFetch(`${BASE}/api/tenant-sheet-sync/import`, {
     method: "POST", credentials: "include",
     headers: { "Content-Type": "application/json" },
@@ -351,7 +353,7 @@ async function importFromSheet(spreadsheetId: string, sheetName: string, mode: "
     const err = await res.json().catch(() => ({}));
     throw new Error((err as { error?: string }).error ?? "Gagal mengimpor data");
   }
-  return res.json() as Promise<{ inserted: number; updated: number; skipped: number; totalRows: number }>;
+  return res.json() as Promise<{ inserted: number; updated: number; skipped: number; totalRows: number; protectedContractDates?: number }>;
 }
 
 async function exportToSheet(spreadsheetId: string, sheetTitle?: string): Promise<{ exported: number }> {
@@ -558,9 +560,14 @@ export default function DataTenant() {
   });
 
   const updateMutation = useMutation({
-    mutationFn: ({ id, data }: { id: number; data: TenantForm }) => updateTenant(id, data),
-    onSuccess: () => {
-      invalidateAll();
+    mutationFn: ({ id, data, siteId }: { id: number; data: Parameters<typeof updateTenant>[1]; siteId: number | null }) => updateTenant(id, data, siteId),
+    onSuccess: async (updated) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["/api/tenants"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/bookings"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/mall-units"] }),
+        queryClient.invalidateQueries({ queryKey: ["tenant-profile", updated.id] }),
+      ]);
       toast({ title: "Berhasil", description: "Data tenant berhasil diperbarui." });
       setDialogOpen(false);
     },
@@ -614,7 +621,7 @@ export default function DataTenant() {
       setPreviewData(null);
       toast({
         title: "Import Selesai",
-        description: `${result.inserted} tenant baru ditambahkan, ${result.updated} diperbarui, ${result.skipped} dilewati dari total ${result.totalRows} baris.`,
+        description: `${result.inserted} tenant baru ditambahkan, ${result.updated} diperbarui, ${result.skipped} dilewati dari total ${result.totalRows} baris.${result.protectedContractDates ? ` Tanggal kontrak ${result.protectedContractDates} tenant dengan booking aktif dipertahankan.` : ""}`,
       });
     },
     onError: (e: Error) => toast({ title: "Gagal Import", description: e.message, variant: "destructive" }),
@@ -654,6 +661,10 @@ export default function DataTenant() {
   }
 
   function openAdd() {
+    if (activeSiteId === null || activeSiteId <= 0) {
+      toast({ title: "Pilih lokasi", description: "Pilih lokasi spesifik sebelum menambah tenant.", variant: "destructive" });
+      return;
+    }
     setEditTarget(null);
     setForm(EMPTY_FORM);
     setLogoFile(null);
@@ -716,6 +727,11 @@ export default function DataTenant() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
 
+    if (!editTarget && (activeSiteId === null || activeSiteId <= 0)) {
+      toast({ title: "Pilih lokasi", description: "Pilih lokasi spesifik sebelum menambah tenant.", variant: "destructive" });
+      return;
+    }
+
     if (!form.businessName.trim()) {
       toast({ title: "Validasi Gagal", description: "Nama usaha wajib diisi.", variant: "destructive" });
       return;
@@ -756,7 +772,19 @@ export default function DataTenant() {
     };
 
     if (editTarget) {
-      updateMutation.mutate({ id: editTarget.id, data: payload });
+      const oldStart = editTarget.contractStartDate ?? null;
+      const oldEnd = editTarget.contractEndDate ?? null;
+      const { contractStartDate, contractEndDate, ...otherFields } = payload;
+      const datesChanged = contractStartDate !== oldStart || contractEndDate !== oldEnd;
+      // A date-only save must not replay stale rent, identity, or other form fields.
+      const changedFields = Object.fromEntries(Object.entries(otherFields).filter(([key, value]) => {
+        const original = editTarget[key as keyof Tenant];
+        if (key.startsWith("default") && key.endsWith("Amount")) return String(value ?? "0") !== String(original || "0") && Number(value) !== Number(original ?? 0);
+        return String(value ?? "") !== String(original ?? "");
+      })) as Partial<TenantForm>;
+      updateMutation.mutate({ id: editTarget.id, siteId: activeSiteId, data: datesChanged ? {
+        ...changedFields, contractStartDate, contractEndDate, expectedContractWindow: { startDate: oldStart, endDate: oldEnd, bookingId: editTarget.contractBookingId ?? null },
+      } : otherFields });
     } else {
       createMutation.mutate(payload);
     }
@@ -868,7 +896,7 @@ export default function DataTenant() {
       STATUS_LABEL[t.status] ?? t.status,
       t.totalOutstanding > 0 ? t.totalOutstanding : 0,
       t.contractEndDate
-        ? new Date(t.contractEndDate).toLocaleDateString("id-ID")
+        ? new Date(t.contractEndDate + "T00:00:00Z").toLocaleDateString("id-ID", { timeZone: "UTC" })
         : "",
       t.notes ?? "",
     ]);
@@ -910,10 +938,15 @@ export default function DataTenant() {
               : "Daftar seluruh tenant yang terdaftar."}
           </p>
         </div>
-        <Button onClick={openAdd} className="gap-2">
-          <Plus className="h-4 w-4" />
-          Tambah Tenant
-        </Button>
+        <div className="flex flex-col items-start gap-1 sm:items-end">
+          <Button onClick={openAdd} className="gap-2" disabled={activeSiteId === null || activeSiteId <= 0}>
+            <Plus className="h-4 w-4" />
+            Tambah Tenant
+          </Button>
+          {activeSiteId === 0 && (
+            <p className="text-xs text-muted-foreground">Pilih lokasi spesifik sebelum menambah tenant.</p>
+          )}
+        </div>
       </div>
 
       {/* Summary */}
@@ -1448,7 +1481,7 @@ export default function DataTenant() {
                               return <span className="text-xs text-muted-foreground">—</span>;
                             }
                             const fmtDate = (d: string) =>
-                              new Date(d).toLocaleDateString("id-ID", { day: "numeric", month: "short", year: "numeric" });
+                              new Date(d + "T00:00:00Z").toLocaleDateString("id-ID", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
                             return (
                               <div className="flex flex-col gap-0.5">
                                 {tenant.contractEndDate && (
@@ -1475,7 +1508,7 @@ export default function DataTenant() {
                             >
                               <Eye className="h-4 w-4" />
                             </Button>
-                            <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => openEdit(tenant)}>
+                            <Button variant="ghost" size="icon" aria-label="Edit" className="h-8 w-8" onClick={() => openEdit(tenant)}>
                               <Pencil className="h-4 w-4" />
                             </Button>
                             <Button

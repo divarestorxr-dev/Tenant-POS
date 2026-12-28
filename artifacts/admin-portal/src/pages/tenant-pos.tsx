@@ -217,7 +217,7 @@ const statusConfig: Record<
   UNPAID: { label: "Belum Bayar", box: "bg-amber-50 border-amber-400 hover:bg-amber-100", badge: "bg-amber-100 text-amber-700 border-amber-300", icon: <Clock className="w-3 h-3" /> },
   PARTIAL: { label: "Bayar Sebagian", box: "bg-blue-50 border-blue-400 hover:bg-blue-100", badge: "bg-blue-100 text-blue-700 border-blue-300", icon: <AlertCircle className="w-3 h-3" /> },
   OVERDUE: { label: "Jatuh Tempo", box: "bg-red-50 border-red-400 hover:bg-red-100", badge: "bg-red-100 text-red-700 border-red-300", icon: <AlertTriangle className="w-3 h-3" /> },
-  VACANT: { label: "Kosong", box: "bg-slate-100 border-slate-300 hover:bg-slate-200", badge: "bg-slate-100 text-slate-500 border-slate-300", icon: <CircleDashed className="w-3 h-3" /> },
+  VACANT: { label: "Belum ada tagihan", box: "bg-slate-100 border-slate-300 hover:bg-slate-200", badge: "bg-slate-100 text-slate-500 border-slate-300", icon: <CircleDashed className="w-3 h-3" /> },
 };
 
 const invoiceStatusConfig: Record<string, { label: string; badge: string }> = {
@@ -249,6 +249,12 @@ function formatTanggalID(dateStr: string | null): string {
   if (isNaN(d.getTime())) return dateStr;
   return d.toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" });
 }
+function boothLabel(item: FloorPlanItem): string {
+  const booth = item.boothNumber?.trim();
+  if (!booth) return "Booth belum tercatat";
+  return item.unitStatus ? booth : `${booth} (belum cocok master)`;
+}
+
 function resolveStatus(item: FloorPlanItem): PaymentStatus | "VACANT" {
   // Backend sudah menghitung status berdasarkan invoice efektif (periode berjalan
   // + tunggakan lama). Jangan override hanya karena booking aktif tidak ada.
@@ -619,12 +625,18 @@ function VoidPaymentDialog({ payment, candidatePayments, onClose }: {
       if (!r.ok) throw new Error(d.error ?? "Gagal void");
       return d;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["payment-history"] });
-      void queryClient.invalidateQueries({ queryKey: ["tenant-all-payments"] });
-      void queryClient.invalidateQueries({ queryKey: ["tenant-pos-floor-plan"] });
-      void queryClient.invalidateQueries({ queryKey: ["tenant-pos-overview"] });
-      void queryClient.invalidateQueries({ queryKey: ["tenant-invoices-pos"] });
+    onSuccess: async ({ paymentId }) => {
+      // Reflect the committed void even if the history refetch is slow.
+      const update = (rows?: PaymentHistoryItem[]) => rows?.map(row =>
+        row.id === paymentId ? { ...row, isVoided: true, voidReason: reason } : row
+      );
+      const keys = ["payment-history", "tenant-all-payments", "tenant-pos-floor-plan",
+        "tenant-pos-overview", "tenant-invoices-pos", "receipt-history", "pos-daily-report"];
+      await Promise.all(keys.map(key => queryClient.cancelQueries({ queryKey: [key] })));
+      for (const key of ["payment-history", "tenant-all-payments"]) {
+        queryClient.setQueriesData<PaymentHistoryItem[]>({ queryKey: [key] }, update);
+      }
+      await Promise.all(keys.map(key => queryClient.invalidateQueries({ queryKey: [key] })));
       toast({ title: "Void Berhasil", description: `Pembayaran ${payment?.receiptNumber ?? ""} berhasil di-void.` });
       onClose(true);
     },
@@ -701,7 +713,7 @@ function VoidPaymentDialog({ payment, candidatePayments, onClose }: {
         <AlertDialogFooter>
           <AlertDialogCancel disabled={mutation.isPending} onClick={() => onClose(false)}>Batal</AlertDialogCancel>
           <AlertDialogAction
-            onClick={() => mutation.mutate()}
+            onClick={(event) => { event.preventDefault(); mutation.mutate(); }}
             disabled={mutation.isPending || reason.trim().length < 3}
             className="bg-red-600 hover:bg-red-700 text-white"
           >
@@ -1106,13 +1118,13 @@ function BoothCard({ item, selected, onClick }: { item: FloorPlanItem; selected:
         {/* No. Tenant + Unit Status badge */}
         <div className="flex items-center justify-between gap-1">
           <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest leading-none">
-            No. {item.boothNumber}
+            {boothLabel(item)}
           </p>
           {item.unitStatus && (() => {
             const unitBadge =
-              item.unitStatus === "occupied"    ? { label: "Terisi",    cls: "bg-blue-50 text-blue-600 border-blue-200" } :
-              item.unitStatus === "available"   ? { label: "Kosong",    cls: "bg-emerald-50 text-emerald-600 border-emerald-200" } :
-              item.unitStatus === "maintenance" ? { label: "Perbaikan", cls: "bg-amber-50 text-amber-600 border-amber-200" } :
+              item.unitStatus === "occupied"    ? { label: "Master: Terisi",    cls: "bg-blue-50 text-blue-600 border-blue-200" } :
+              item.unitStatus === "available"   ? { label: "Master: Tersedia",    cls: "bg-emerald-50 text-emerald-600 border-emerald-200" } :
+              item.unitStatus === "maintenance" ? { label: "Master: Perbaikan", cls: "bg-amber-50 text-amber-600 border-amber-200" } :
               null;
             if (!unitBadge) return null;
             return (
@@ -1124,8 +1136,8 @@ function BoothCard({ item, selected, onClick }: { item: FloorPlanItem; selected:
         </div>
 
         {/* Nama bisnis */}
-        <p className={cn("text-[12px] font-bold leading-tight truncate", isVacant ? "text-slate-300 italic" : "text-slate-800")}>
-          {isVacant ? "Kosong" : item.businessName}
+        <p className="text-[12px] font-bold leading-tight truncate text-slate-800">
+          {item.businessName}
         </p>
 
         {/* Ringkasan tagihan aktif — bukan total kontrak */}
@@ -1202,7 +1214,7 @@ function FloorPlanSkeleton() {
 function StatusLegend() {
   return (
     <div className="flex items-center gap-3 flex-wrap">
-      {([["PAID", "Lunas", "bg-emerald-400"], ["UNPAID", "Belum Bayar", "bg-amber-400"], ["PARTIAL", "Sebagian", "bg-blue-400"], ["OVERDUE", "Jatuh Tempo", "bg-red-400"], ["VACANT", "Kosong", "bg-slate-300"]] as const).map(([s, label, color]) => (
+      {([["PAID", "Lunas", "bg-emerald-400"], ["UNPAID", "Belum Bayar", "bg-amber-400"], ["PARTIAL", "Sebagian", "bg-blue-400"], ["OVERDUE", "Jatuh Tempo", "bg-red-400"], ["VACANT", "Belum ada tagihan", "bg-slate-300"]] as const).map(([s, label, color]) => (
         <span key={s} className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <span className={cn("w-2.5 h-2.5 rounded-sm inline-block border", color)} />{label}
         </span>
@@ -1240,7 +1252,7 @@ function FilterBar({ filters, onChange, totalCount, filteredCount }: {
         ))}
       </div>
       <span className="text-xs text-muted-foreground whitespace-nowrap shrink-0">
-        {hasFilter ? <span><span className="font-semibold text-primary">{filteredCount}</span>/{totalCount}</span> : <span>{totalCount} unit</span>}
+        {hasFilter ? <span><span className="font-semibold text-primary">{filteredCount}</span>/{totalCount}</span> : <span>{totalCount} entri tenant</span>}
       </span>
       {hasFilter && <button onClick={() => onChange({ search: "", status: "", area: "" })} className="flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 text-xs font-medium text-slate-600 bg-white hover:bg-slate-100 transition-colors whitespace-nowrap"><RotateCcw className="w-3 h-3" /></button>}
     </div>
@@ -1321,7 +1333,7 @@ function DetailPanel({ item, onClose, onProses, onBayarInvoice, currentShiftId }
     return (
       <div className="flex flex-col items-center justify-center h-full text-center p-6 text-muted-foreground">
         <Receipt className="w-12 h-12 mb-4 opacity-25" />
-        <p className="text-base font-medium">Pilih tenant pada denah</p>
+        <p className="text-base font-medium">Pilih tenant pada daftar</p>
         <p className="text-sm mt-1">untuk melihat detail pembayaran</p>
       </div>
     );
@@ -1339,14 +1351,7 @@ function DetailPanel({ item, onClose, onProses, onBayarInvoice, currentShiftId }
       {receiptPaymentId !== null && (
         <ModalReceipt paymentId={receiptPaymentId} onClose={() => setReceiptPaymentId(null)} />
       )}
-      <VoidPaymentDialog payment={voidTarget} candidatePayments={paymentHistory.data ?? []} onClose={(voided) => {
-        setVoidTarget(null);
-        if (voided) {
-          void queryClient.invalidateQueries({ queryKey: ["payment-history", item.bookingId] });
-          void queryClient.invalidateQueries({ queryKey: ["tenant-all-payments", item.tenantId] });
-          void queryClient.invalidateQueries({ queryKey: ["tenant-invoices-pos", item.tenantId] });
-        }
-      }} />
+      <VoidPaymentDialog payment={voidTarget} candidatePayments={paymentHistory.data ?? []} onClose={() => setVoidTarget(null)} />
       <RefundPaymentDialog payment={refundTarget} onClose={(refunded) => {
         setRefundTarget(null);
         if (refunded) {
@@ -1374,9 +1379,9 @@ function DetailPanel({ item, onClose, onProses, onBayarInvoice, currentShiftId }
       <div className="px-4 pt-4 pb-3 border-b bg-slate-50/60 shrink-0">
         <div className="flex items-start justify-between gap-2 mb-2">
           <div className="min-w-0">
-            <p className="text-[11px] text-muted-foreground">{item.boothNumber}{item.areaName ? ` · ${item.areaName}` : ""}</p>
-            <h3 className="font-bold text-sm leading-tight mt-0.5">{isVacant ? "Unit Kosong" : item.businessName}</h3>
-            {!isVacant && <p className="text-xs text-muted-foreground mt-0.5">{item.ownerName}</p>}
+            <p className="text-[11px] text-muted-foreground">{boothLabel(item)}{item.areaName ? ` · ${item.areaName}` : ""}</p>
+            <h3 className="font-bold text-sm leading-tight mt-0.5">{item.businessName}</h3>
+            <p className="text-xs text-muted-foreground mt-0.5">{item.ownerName}</p>
           </div>
           <button onClick={onClose} className="text-muted-foreground hover:text-foreground shrink-0 mt-0.5"><X className="w-4 h-4" /></button>
         </div>
@@ -1414,8 +1419,8 @@ function DetailPanel({ item, onClose, onProses, onBayarInvoice, currentShiftId }
         {isVacant ? (
           <div className="flex flex-col items-center justify-center h-full text-center p-6 text-muted-foreground">
             <CircleDashed className="w-10 h-10 mb-3 opacity-30" />
-            <p className="text-sm font-medium">Unit Belum Tersewa</p>
-            <p className="text-xs mt-1">Unit ini tersedia untuk disewakan</p>
+            <p className="text-sm font-medium">Belum ada tagihan aktif</p>
+            <p className="text-xs mt-1">Tenant terdaftar. Periksa penempatan fisik pada Unit Kantin.</p>
           </div>
         ) : activeTab === "info" ? (
           <div className="p-4 space-y-4">
@@ -1485,7 +1490,7 @@ function DetailPanel({ item, onClose, onProses, onBayarInvoice, currentShiftId }
             <div>
               <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">Info Booth</p>
               <div className="bg-muted/30 rounded-lg px-3 divide-y divide-border/60">
-                <DetailRow label="Nomor Booth" value={item.boothNumber} />
+                <DetailRow label="Nomor Booth" value={boothLabel(item)} />
                 {item.areaName && <DetailRow label="Area / Zona" value={item.areaName} />}
               </div>
             </div>
@@ -2204,7 +2209,7 @@ function ModalPembayaran({ item, invoice, shiftId, cashierName, onClose, onSucce
                 tanggal: formatTanggal(now),
                 jam: formatJam(now),
                 cabang: item.areaName,
-                unitId: item.boothNumber,
+                unitId: item.boothNumber || "—",
                 unitNama: item.businessName,
                 penyewa: item.businessName,
                 kategori: item.category ?? "—",
@@ -3193,6 +3198,13 @@ export default function TenantPos() {
   const currentShift = useCurrentShift();
 
   const allItems = floorPlan.data ?? [];
+  useEffect(() => {
+    if (!floorPlan.data) return;
+    setSelected(previous => previous
+      ? floorPlan.data?.find(row => row.id === previous.id && row.tenantId === previous.tenantId) ?? null
+      : null);
+  }, [floorPlan.data]);
+
   const availableAreas = useMemo(() => [...new Set(allItems.map((i) => i.areaName))].sort(), [allItems]);
 
   const filteredItems = useMemo(() => {
@@ -3218,7 +3230,7 @@ export default function TenantPos() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">POS Kasir</h1>
-          <p className="text-muted-foreground mt-0.5 text-sm">Klik unit pada denah untuk melihat detail dan memproses pembayaran</p>
+          <p className="text-muted-foreground mt-0.5 text-sm">Pilih tenant untuk melihat detail dan memproses pembayaran. Denah fisik tersedia di menu Unit Kantin.</p>
         </div>
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" className="text-xs" onClick={() => setShowReceiptHistory(true)}>
@@ -3279,12 +3291,12 @@ export default function TenantPos() {
           )}
           <CardHeader className="py-3 px-3 sm:px-4 border-b flex-col gap-2 sm:flex-row sm:items-center sm:justify-between space-y-0">
             <div className="flex items-center gap-2">
-              <CardTitle className="text-sm font-semibold text-slate-700">Denah Tenant</CardTitle>
+              <CardTitle className="text-sm font-semibold text-slate-700">Daftar Tenant</CardTitle>
               {activeSite && sites.length === 1 && (
                 <span className="text-[10px] text-muted-foreground">· {activeSite.name}</span>
               )}
               {hasFilter && !floorPlan.isLoading && (
-                <span className="text-[10px] text-muted-foreground">({filteredItems.length}/{allItems.length} unit)</span>
+                <span className="text-[10px] text-muted-foreground">({filteredItems.length}/{allItems.length} entri tenant)</span>
               )}
             </div>
             <div className="flex w-full sm:w-auto items-center gap-2 flex-wrap sm:justify-end">
@@ -3300,7 +3312,7 @@ export default function TenantPos() {
                         : "text-muted-foreground border-muted hover:border-slate-300"
                     )}
                   >
-                    {s === null ? "Semua" : s === "PAID" ? "Lunas" : s === "UNPAID" ? "Belum Bayar" : s === "PARTIAL" ? "Sebagian" : s === "OVERDUE" ? "Jatuh Tempo" : "Kosong"}
+                    {s === null ? "Semua" : s === "PAID" ? "Lunas" : s === "UNPAID" ? "Belum Bayar" : s === "PARTIAL" ? "Sebagian" : s === "OVERDUE" ? "Jatuh Tempo" : "Belum ada tagihan"}
                   </button>
                 ))}
               </div>
@@ -3324,7 +3336,7 @@ export default function TenantPos() {
             ) : floorPlan.isError ? (
               <div className="flex flex-col items-center justify-center h-full text-center p-10 text-destructive">
                 <AlertTriangle className="w-10 h-10 mb-3 opacity-60" />
-                <p className="font-medium">Gagal memuat data denah</p>
+                <p className="font-medium">Gagal memuat daftar tenant</p>
                 <Button variant="outline" size="sm" className="mt-3" onClick={() => floorPlan.refetch()}>Coba Lagi</Button>
               </div>
             ) : allItems.length === 0 ? (
@@ -3348,7 +3360,7 @@ export default function TenantPos() {
             ) : filteredItems.length === 0 ? (
               <div className="flex flex-col items-center justify-center h-full text-center p-10 text-muted-foreground">
                 <Building2 className="w-10 h-10 mb-3 opacity-25" />
-                <p className="font-medium text-sm">Tidak ada unit dengan status ini</p>
+                <p className="font-medium text-sm">Tidak ada tenant dengan status ini</p>
                 <button className="text-xs text-primary mt-2 hover:underline" onClick={() => handleFilterChange({ status: "" })}>Tampilkan semua</button>
               </div>
             ) : (

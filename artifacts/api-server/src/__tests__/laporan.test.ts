@@ -3,6 +3,7 @@ import { makeAuthAgent } from "./helpers/agent";
 import {
   createTestTenant,
   createTestBooking,
+  createTestInvoice,
   createTestPayment,
   cleanupAll,
 } from "./helpers/factory";
@@ -89,6 +90,31 @@ describe("Fase 6 — Laporan Piutang", () => {
       expect(res.body.buckets.length).toBeGreaterThanOrEqual(4);
       const labels = res.body.buckets.map((b: any) => b.label);
       expect(labels.some((l: string) => l.includes("30"))).toBe(true);
+    });
+  });
+
+  describe("GET /api/laporan/rekap-tenant", () => {
+    it("counts issued invoices and excludes draft and cancelled amounts", async () => {
+      const tenant = await createTestTenant();
+      await createTestInvoice(tenant.id, undefined, {
+        status: "unpaid", totalAmount: "8000000", paidAmount: "0", outstandingAmount: "8000000",
+      });
+      await createTestInvoice(tenant.id, undefined, {
+        status: "paid", totalAmount: "2000000", paidAmount: "2000000", outstandingAmount: "0",
+      });
+      await createTestInvoice(tenant.id, undefined, {
+        status: "draft", totalAmount: "50000000", paidAmount: "0", outstandingAmount: "50000000",
+      });
+      await createTestInvoice(tenant.id, undefined, {
+        status: "cancelled", totalAmount: "800000000", paidAmount: "0", outstandingAmount: "800000000",
+      });
+      const res = await owner.get("/api/laporan/rekap-tenant");
+      expect(res.status).toBe(200);
+      const row = res.body.find((r: any) => r.tenantId === tenant.id);
+      expect(row).toMatchObject({
+        totalBilled: 10000000, totalPaid: 2000000, totalOutstanding: 8000000,
+        invoiceCount: 2, paidCount: 1, unpaidCount: 1, overdueCount: 0,
+      });
     });
   });
 

@@ -5,6 +5,8 @@ import {
   createTestBooking,
   createTestInvoice,
   createTestShift,
+  createTestUnit,
+  getSportSiteId,
   cleanupAll,
   track,
 } from "./helpers/factory";
@@ -55,6 +57,54 @@ afterAll(async () => {
 });
 
 describe("Fase 4 — POS Pembayaran", () => {
+  describe("GET /api/tenant-pos/payments-history", () => {
+    it("memfilter tenant sebelum pagination dan menjaga kombinasi filter", async () => {
+      const stamp = Date.now();
+      const first = await createTestTenant({ businessName: `QA Filter A ${stamp}` });
+      const second = await createTestTenant({ businessName: `QA Filter B ${stamp}` });
+      for (const [tenant, number, method] of [[first, 1, "transfer"], [first, 2, "transfer"], [first, 3, "tunai"], [second, 4, "transfer"]] as const) {
+        const [payment] = await db.insert(tenantPaymentsTable).values({
+          siteId: tenant.siteId,
+          tenantId: tenant.id,
+          amount: "1000",
+          method,
+          paymentMethod: method,
+          status: "PAID",
+          paymentStatus: "PAID",
+          approvalStatus: "approved",
+          sourceType: "manual",
+          paymentNumber: `QA-FILTER-${stamp}-${number}`,
+          receiptNumber: `QA-FILTER-${stamp}-${number}`,
+          paidAt: new Date(2026, 10, number, 12),
+          isVoided: false,
+        }).returning({ id: tenantPaymentsTable.id });
+        track("payments", payment.id);
+      }
+      const options = await finance.get("/api/tenant-pos/payments-history/tenants").set("x-site-id", String(first.siteId));
+      expect(options.status).toBe(200);
+      expect(options.body.filter((option: { id: number }) => option.id === first.id)).toHaveLength(1);
+      expect(options.body.some((option: { id: number }) => option.id === second.id)).toBe(true);
+      const url = `/api/tenant-pos/payments-history?tenantId=${first.id}&method=transfer&status=approved&source=manual&from=2026-11-01&to=2026-11-02&search=QA-FILTER-${stamp}&pageSize=1`;
+      const page1 = await finance.get(url + "&page=1").set("x-site-id", String(first.siteId));
+      const page2 = await finance.get(url + "&page=2").set("x-site-id", String(first.siteId));
+      for (const page of [page1, page2]) {
+        expect(page.status).toBe(200);
+        expect(page.body.total).toBe(2);
+        expect(page.body.data).toHaveLength(1);
+        expect(page.body.data[0].tenantName).toBe(first.businessName);
+      }
+      expect(page1.body.data[0].id).not.toBe(page2.body.data[0].id);
+      expect((await finance.get("/api/tenant-pos/payments-history?tenantId=invalid")).status).toBe(400);
+      const sportSiteId = await getSportSiteId();
+      const otherOptions = await owner.get("/api/tenant-pos/payments-history/tenants").set("x-site-id", String(sportSiteId));
+      expect(otherOptions.status).toBe(200);
+      expect(otherOptions.body.some((option: { id: number }) => option.id === first.id)).toBe(false);
+      const otherSite = await owner.get(url).set("x-site-id", String(sportSiteId));
+      expect(otherSite.status).toBe(200);
+      expect(otherSite.body.total).toBe(0);
+    });
+  });
+
   describe("GET /api/tenant-pos/overview", () => {
     it("mengembalikan statistik overview dengan field yang tepat", async () => {
       const res = await owner.get("/api/tenant-pos/overview");
@@ -116,6 +166,47 @@ describe("Fase 4 — POS Pembayaran", () => {
       const res = await owner.get("/api/tenant-pos/floor-plan");
       expect(res.status).toBe(200);
       expect(Array.isArray(res.body)).toBe(true);
+    });
+
+    it("never invents booth codes or treats another site's unit as a match", async () => {
+      const sportSiteId = await getSportSiteId();
+      const master = await createTestUnit({ status: "occupied" });
+      const sportUnit = await createTestUnit({ siteId: sportSiteId, status: "available" });
+      const [missing, blank, matched, unmatched, sport] = await Promise.all([
+        createTestTenant({ boothNumber: null }),
+        createTestTenant({ boothNumber: "   " }),
+        createTestTenant({ boothNumber: master.unitCode }),
+        createTestTenant({ boothNumber: sportUnit.unitCode }),
+        createTestTenant({ siteId: sportSiteId, boothNumber: sportUnit.unitCode }),
+      ]);
+      const floor = await owner.get("/api/tenant-pos/floor-plan").set("x-site-id", String(master.siteId));
+      expect(floor.status).toBe(200);
+      const get = (id: number) => floor.body.find((row: any) => row.tenantId === id);
+      for (const t of [missing, blank]) {
+        expect(get(t.id)).toMatchObject({ boothNumber: "", unitStatus: null, paymentStatus: "VACANT" });
+      }
+      expect(get(matched.id)).toMatchObject({ boothNumber: master.unitCode, unitStatus: "occupied" });
+      expect(get(unmatched.id)).toMatchObject({ boothNumber: sportUnit.unitCode, unitStatus: null });
+      const other = await owner.get("/api/tenant-pos/floor-plan").set("x-site-id", String(sportSiteId));
+      expect(other.status).toBe(200);
+      expect(other.body.find((row: any) => row.tenantId === sport.id)).toMatchObject({ boothNumber: sportUnit.unitCode, unitStatus: "available" });
+      expect(other.body.some((row: any) => row.tenantId === missing.id)).toBe(false);
+    });
+
+    it("keeps distinct booking row identities stable across refresh and unrelated tenants", async () => {
+      const tenant = await createTestTenant({ boothNumber: null, areaName: "Z-QA" });
+      const a = await createTestBooking(tenant.id);
+      const b = await createTestBooking(tenant.id);
+      const read = () => owner.get("/api/tenant-pos/floor-plan");
+      const first = await read();
+      expect(first.status).toBe(200);
+      const ids = (response: any) => response.body.filter((row: any) => row.tenantId === tenant.id).map((row: any) => row.id).sort();
+      const expected = [`tenant-${tenant.id}-booking-${a.id}`, `tenant-${tenant.id}-booking-${b.id}`].sort();
+      expect(ids(first)).toEqual(expected);
+      await createTestTenant({ areaName: "A-QA", boothNumber: "" });
+      const second = await read();
+      expect(second.status).toBe(200);
+      expect(ids(second)).toEqual(expected);
     });
 
     it("tenant dengan invoice berjalan lunas tetap LUNAS walau punya invoice future belum bayar", async () => {

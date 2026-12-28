@@ -162,5 +162,7 @@ export function requireTenantAccess(tenantId: number) {
 export function getTenantIdsForUser(req: Request): number[] {
   const user = req.user;
   if (!user || user.role !== "tenant_user") return [];
-  return user.tenantAccess?.map((a) => a.tenantId) ?? [];
+  return user.tenantAccess
+    ?.filter((access) => access.status !== "inactive")
+    .map((access) => access.tenantId) ?? [];
 }
