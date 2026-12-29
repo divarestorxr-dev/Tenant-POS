@@ -55,6 +55,7 @@ jobs:
           src/__tests__/tenant-pos.test.ts
           src/__tests__/invoices.test.ts
           src/__tests__/bookings.test.ts
+          src/__tests__/tenants.test.ts
           src/__tests__/invoice-payment-laporan.test.ts
           src/__tests__/whatsapp-payment-approval.test.ts
       - name: Record test SHA
