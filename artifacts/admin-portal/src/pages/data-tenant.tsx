@@ -317,6 +317,7 @@ type PreviewTenantRow = {
   notes: string | null;
   isNew: boolean;
   isAmbiguous?: boolean;
+  needsSite?: boolean;
 };
 
 async function fetchSheetSyncConfig(): Promise<SheetSyncConfig> {
@@ -344,7 +345,7 @@ async function previewFromSheet(spreadsheetId: string, sheetName: string): Promi
   return res.json() as Promise<{ tenants: PreviewTenantRow[]; totalRows: number }>;
 }
 
-async function importFromSheet(spreadsheetId: string, sheetName: string, mode: "upsert" | "insert_only"): Promise<{ inserted: number; updated: number; skipped: number; totalRows: number; protectedContractDates?: number; ambiguousRows?: number }> {
+async function importFromSheet(spreadsheetId: string, sheetName: string, mode: "upsert" | "insert_only"): Promise<{ inserted: number; updated: number; skipped: number; totalRows: number; protectedContractDates?: number; ambiguousRows?: number; needsSiteRows?: number }> {
   const res = await apiFetch(`${BASE}/api/tenant-sheet-sync/import`, {
     method: "POST", credentials: "include",
     headers: { "Content-Type": "application/json" },
@@ -354,7 +355,7 @@ async function importFromSheet(spreadsheetId: string, sheetName: string, mode: "
     const err = await res.json().catch(() => ({}));
     throw new Error((err as { error?: string }).error ?? "Gagal mengimpor data");
   }
-  return res.json() as Promise<{ inserted: number; updated: number; skipped: number; totalRows: number; protectedContractDates?: number; ambiguousRows?: number }>;
+  return res.json() as Promise<{ inserted: number; updated: number; skipped: number; totalRows: number; protectedContractDates?: number; ambiguousRows?: number; needsSiteRows?: number }>;
 }
 
 async function exportToSheet(spreadsheetId: string, sheetTitle?: string): Promise<{ exported: number }> {
@@ -622,7 +623,7 @@ export default function DataTenant() {
       setPreviewData(null);
       toast({
         title: "Import Selesai",
-        description: `${result.inserted} tenant baru ditambahkan, ${result.updated} diperbarui, ${result.skipped} dilewati dari total ${result.totalRows} baris.${result.protectedContractDates ? ` Tanggal kontrak ${result.protectedContractDates} tenant dengan booking aktif dipertahankan.` : ""}${result.ambiguousRows ? ` ${result.ambiguousRows} baris dilewati karena identitas tenant tidak unik.` : ""}`,
+        description: `${result.inserted} tenant baru ditambahkan, ${result.updated} diperbarui, ${result.skipped} dilewati dari total ${result.totalRows} baris.${result.protectedContractDates ? ` Tanggal kontrak ${result.protectedContractDates} tenant dengan booking aktif dipertahankan.` : ""}${result.ambiguousRows ? ` ${result.ambiguousRows} baris dilewati karena identitas tenant tidak unik.` : ""}${result.needsSiteRows ? ` ${result.needsSiteRows} tenant baru: pilih lokasi spesifik untuk import.` : ""}`,
       });
     },
     onError: (e: Error) => toast({ title: "Gagal Import", description: e.message, variant: "destructive" }),
@@ -2053,9 +2054,10 @@ export default function DataTenant() {
                       <div className="px-3 py-2 border-b flex items-center justify-between bg-muted/30">
                         <span className="text-xs font-medium">{previewData.length} baris ditemukan</span>
                         <div className="flex gap-3 text-xs">
-                          <span className="text-green-600 font-medium">{previewData.filter((r) => r.isNew).length} baru</span>
+                          <span className="text-green-600 font-medium">{previewData.filter((r) => r.isNew && !r.needsSite).length} baru</span>
                           <span className="text-amber-600 font-medium">{previewData.filter((r) => !r.isNew && !r.isAmbiguous).length} akan diperbarui</span>
                           {previewData.some((r) => r.isAmbiguous) && <span className="text-red-600 font-medium">{previewData.filter((r) => r.isAmbiguous).length} ambigu — dilewati</span>}
+                          {previewData.some((r) => r.needsSite) && <span className="text-amber-600 font-medium">{previewData.filter((r) => r.needsSite).length} baru — pilih lokasi</span>}
                         </div>
                       </div>
                       <div className="overflow-x-auto max-h-48">
@@ -2079,7 +2081,7 @@ export default function DataTenant() {
                                       ? "bg-green-100 text-green-700 border-green-200"
                                       : "bg-amber-100 text-amber-700 border-amber-200"
                                   }`}>
-                                    {row.isAmbiguous ? "Ambigu" : row.isNew ? "Baru" : "Update"}
+                                    {row.isAmbiguous ? "Ambigu" : row.needsSite ? "Pilih lokasi" : row.isNew ? "Baru" : "Update"}
                                   </span>
                                 </td>
                                 <td className="px-3 py-1.5 font-medium">{row.businessName}</td>

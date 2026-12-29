@@ -4,7 +4,7 @@ import { createTestTenant, createTestBooking, createTestInvoice, createTestPayme
 
 import { db } from "@workspace/db";
 import { tenantsTable, tenantBookingsTable, tenantInvoicesTable, tenantPaymentsTable, mallUnitsTable } from "@workspace/db/schema";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 
 import { readFromSheet } from "../services/google-sheets";
 vi.mock("../services/google-sheets", async (importOriginal) => ({
@@ -274,7 +274,7 @@ describe("Fase 1+8 — Tenant CRUD & Validasi", () => {
       expect((await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, booking.id)))[0]).toEqual(booking);
     });
 
-    it("ALL import skips ambiguous identities across sites and preserves unassigned new rows", async () => {
+    it("ALL import skips ambiguous identities and requires explicit site for new rows", async () => {
       const siteA = await getDefaultSiteId();
       const siteB = await getSportSiteId();
       const businessName = `${TEST_PREFIX} Duplicate Sheet ${Date.now()}`;
@@ -289,35 +289,36 @@ describe("Fase 1+8 — Tenant CRUD & Validasi", () => {
       ]);
       const preview = await owner.post("/api/tenant-sheet-sync/preview").set("x-site-code", "ALL").send({ spreadsheetId: "qa-synthetic" });
       expect(preview.status).toBe(200);
-      expect(preview.body.tenants).toMatchObject([{ isNew: false, isAmbiguous: true }, { isNew: true, isAmbiguous: false }]);
+      expect(preview.body.tenants).toMatchObject([{ isNew: false, isAmbiguous: true, needsSite: false }, { isNew: true, isAmbiguous: false, needsSite: true }]);
       const result = await owner.post("/api/tenant-sheet-sync/import").set("x-site-code", "ALL").send({ spreadsheetId: "qa-synthetic" });
       expect(result.status, JSON.stringify(result.body)).toBe(200);
+      expect(result.body).toMatchObject({ inserted: 0, updated: 0, skipped: 2, ambiguousRows: 1, needsSiteRows: 1 });
+      expect((await db.select().from(tenantsTable).where(eq(tenantsTable.businessName, newName))).length).toBe(0);
+      vi.mocked(readFromSheet).mockResolvedValue([
+        ["nama usaha", "nama pemilik", "start_date", "end_date"],
+        [newName, ownerName, start, oldEnd],
+      ]);
+      const scoped = await owner.post("/api/tenant-sheet-sync/import").set("x-site-id", String(siteA)).send({ spreadsheetId: "qa-synthetic" });
+      expect(scoped.status, JSON.stringify(scoped.body)).toBe(200);
       const [created] = await db.select().from(tenantsTable).where(eq(tenantsTable.businessName, newName));
       if (created) track("tenants", created.id);
-      expect(result.body).toMatchObject({ inserted: 1, updated: 0, skipped: 1, ambiguousRows: 1 });
-      expect(created).toMatchObject({ siteId: null, contractEndDate: oldEnd });
+      expect(scoped.body).toMatchObject({ inserted: 1, updated: 0, skipped: 0, needsSiteRows: 0 });
+      expect(created).toMatchObject({ siteId: siteA, contractEndDate: oldEnd });
       expect((await db.select().from(tenantsTable).where(eq(tenantsTable.id, a.id)))[0]).toEqual(a);
       expect((await db.select().from(tenantsTable).where(eq(tenantsTable.id, b.id)))[0]).toEqual(b);
     });
 
-    it("updates unassigned standalone tenant dates in ALL without relocating it", async () => {
-      const tenant = await createTestTenant({ siteId: null, companyId: null, contractStartDate: start, contractEndDate: oldEnd });
-      const result = await owner.put("/api/tenants/" + tenant.id).set("x-site-code", "ALL").send({
-        ...payload(tenant), expectedContractWindow: { startDate: start, endDate: oldEnd, bookingId: null },
-      });
-      expect(result.status, JSON.stringify(result.body)).toBe(200);
-      expect(result.body).toMatchObject({ siteId: null, companyId: null, contractEndDate: newEnd });
-      const [saved] = await db.select().from(tenantsTable).where(eq(tenantsTable.id, tenant.id));
-      expect(saved).toEqual({ ...tenant, contractEndDate: newEnd, updatedAt: saved.updatedAt });
-      const list = await owner.get("/api/tenants").set("x-site-code", "ALL");
-      expect(list.body.find((r: { id: number }) => r.id === tenant.id)).toMatchObject({ contractEndDate: newEnd, contractBookingId: null });
-      const detail = await owner.get("/api/tenants/" + tenant.id).set("x-site-code", "ALL");
-      expect(detail.body.contractEndDate).toBe(newEnd);
+    it("keeps the migrated QA tenant site NOT NULL contract", async () => {
+      const result = await db.execute(sql`select is_nullable from information_schema.columns
+        where table_schema = 'public' and table_name = 'tenants' and column_name = 'site_id'`);
+      expect(result.rows[0]).toMatchObject({ is_nullable: "NO" });
     });
 
-    it("rejects an unassigned tenant date edit when a linked active booking exists", async () => {
-      const tenant = await createTestTenant({ siteId: null, companyId: null, contractStartDate: start, contractEndDate: oldEnd });
-      const booking = await createTestBooking(tenant.id, { startDate: start, endDate: oldEnd });
+    it("rejects date edit when a linked active booking belongs to a different site", async () => {
+      const siteA = await getDefaultSiteId();
+      const siteB = await getSportSiteId();
+      const tenant = await createTestTenant({ siteId: siteA, contractStartDate: start, contractEndDate: oldEnd });
+      const booking = await createTestBooking(tenant.id, { siteId: siteB, startDate: start, endDate: oldEnd });
       const result = await owner.put("/api/tenants/" + tenant.id).set("x-site-code", "ALL").send(payload(tenant));
       expect(result.status).toBe(409);
       expect((await db.select().from(tenantsTable).where(eq(tenantsTable.id, tenant.id)))[0]).toEqual(tenant);

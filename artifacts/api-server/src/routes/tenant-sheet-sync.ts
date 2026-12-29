@@ -258,7 +258,7 @@ router.post("/tenant-sheet-sync/preview", requireAnyRole("owner", "admin"), asyn
     const existingMap = indexSheetTenants(existingTenants);
     const preview = parsed.map((t) => {
       const matches = existingMap.get(sheetTenantKey(t)) ?? [];
-      return { ...t, isNew: matches.length === 0, isAmbiguous: matches.length > 1 };
+      return { ...t, isNew: matches.length === 0, isAmbiguous: matches.length > 1, needsSite: matches.length === 0 && siteId === 0 };
     });
 
     res.json({ tenants: preview, totalRows: parsed.length });
@@ -319,6 +319,7 @@ router.post("/tenant-sheet-sync/import", requireAnyRole("owner", "admin"), async
     let skipped = 0;
     let protectedContractDates = 0;
     let ambiguousRows = 0;
+    let needsSiteRows = 0;
 
     for (const t of parsed) {
       const key = sheetTenantKey(t);
@@ -365,10 +366,12 @@ router.post("/tenant-sheet-sync/import", requireAnyRole("owner", "admin"), async
         if (result.protectedDates) protectedContractDates++;
         updated++;
       } else {
-        // Preserve baseline ALL import: unassigned rows are not silently relocated.
+        // Migrated schemas require a concrete site. ALL can update an existing
+        // unique tenant, but a new tenant must be imported in an explicit site.
+        if (!isConcreteSite(siteId)) { skipped++; needsSiteRows++; continue; }
         const [created] = await db.insert(tenantsTable).values({
           ...t,
-          siteId: isConcreteSite(siteId) ? siteId : null,
+          siteId,
         }).returning({ id: tenantsTable.id, siteId: tenantsTable.siteId, businessName: tenantsTable.businessName, ownerName: tenantsTable.ownerName });
         if (created) existingMap.set(key, [created]);
         inserted++;
@@ -376,7 +379,7 @@ router.post("/tenant-sheet-sync/import", requireAnyRole("owner", "admin"), async
     }
 
     logger.info({ inserted, updated, skipped, validationErrors, totalRows: rawParsed.length, siteId }, "[tenant-sheet-sync] Import selesai");
-    res.json({ inserted, updated, skipped, totalRows: rawParsed.length, validationErrors, protectedContractDates, ambiguousRows });
+    res.json({ inserted, updated, skipped, totalRows: rawParsed.length, validationErrors, protectedContractDates, ambiguousRows, needsSiteRows });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     logger.warn({ err }, "[tenant-sheet-sync] Import gagal");

@@ -288,12 +288,16 @@ router.put("/tenants/:id", async (req, res) => {
         // permitting a master-only change. Never infer or assign a location.
         const bookings = await tx.select().from(tenantBookingsTable).where(and(
           eq(tenantBookingsTable.tenantId, id),
-          isConcreteSite(siteId) ? eq(tenantBookingsTable.siteId, siteId) : undefined,
           inArray(tenantBookingsTable.contractStatus, ACTIVE_CONTRACT_STATUSES),
           inArray(tenantBookingsTable.bookingStatus, ACTIVE_BOOKING_STATUSES),
         )).orderBy(desc(tenantBookingsTable.id)).for("update");
         if (!isConcreteSite(siteId) && (siteId !== null || bookings.length > 0)) {
           throw new ContractWindowError(409, "Booking aktif memerlukan lokasi tenant yang valid");
+        }
+        // A linked active booking with a mismatched site is not a master-only
+        // tenant. Reject explicitly instead of presenting a false-success date.
+        if (bookings.some(b => b.siteId !== siteId)) {
+          throw new ContractWindowError(409, "Lokasi booking aktif tidak sesuai tenant; pilih kontrak yang benar");
         }
         const booking = bookings[0];
         const currentStart = booking?.startDate ?? before.contractStartDate;
