@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   package:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     env:
       CANDIDATE_SHA: d5e92609823a56affdc7dae12e6936d453d71082
@@ -14,7 +14,7 @@ jobs:
       NODE_ENV: development
       APP_ENV: development
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: d5e92609823a56affdc7dae12e6936d453d71082
           persist-credentials: false
@@ -24,16 +24,20 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           test -z "$(git status --porcelain)"
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
         with:
           version: 10.33.0
           run_install: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 22
+          node-version: 22.24.0
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Compile affected API and admin portal only
+        env:
+          NODE_ENV: production
+          ENABLE_DEV_LOGIN: "false"
+          BASE_PATH: "/"
         shell: bash
         run: |
           set -euo pipefail
@@ -44,6 +48,8 @@ jobs:
           node scripts/verify-hostinger-release.mjs
           diff -qr artifacts/admin-portal/dist/public artifacts/api-server/dist/public
           test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          git diff --exit-code
+          git diff --cached --exit-code
       - name: Package candidate evidence without runtime credentials
         shell: bash
         run: |
@@ -56,13 +62,13 @@ jobs:
             echo 'Forbidden private credential pattern detected'; exit 1
           fi
           find artifacts/api-server/dist artifacts/admin-portal/dist -type f -print0 | sort -z | xargs -0 sha256sum > candidate-evidence/files.sha256
-          printf 'candidate=%s\nbaseline=%s\nrun=%s\nnode=%s\npnpm=%s\n' "$CANDIDATE_SHA" "$PROD_BASELINE" "$GITHUB_RUN_ID" "$(node --version)" "$(pnpm --version)" > candidate-evidence/provenance.txt
+          printf 'candidate=%s\nbaseline=%s\nrun=%s\nnode=%s\npnpm=%s\nbuild_NODE_ENV=production\nbuild_ENABLE_DEV_LOGIN=false\nbuild_BASE_PATH=/\n' "$CANDIDATE_SHA" "$PROD_BASELINE" "$GITHUB_RUN_ID" "$(node --version)" "$(pnpm --version)" > candidate-evidence/provenance.txt
           tar -czf candidate-evidence/tenant107-dist.tar.gz artifacts/api-server/dist artifacts/admin-portal/dist
           (cd candidate-evidence && sha256sum tenant107-dist.tar.gz files.sha256 provenance.txt > package.sha256)
           cat candidate-evidence/provenance.txt candidate-evidence/package.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: tenant107-d5e9260-candidate-evidence
+          name: tenant107-d5e9260-production-profile-qa-evidence
           path: candidate-evidence/
           if-no-files-found: error
           retention-days: 14
