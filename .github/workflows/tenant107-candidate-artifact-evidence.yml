@@ -1,0 +1,68 @@
+name: Tenant 107 candidate artifact evidence
+on:
+  push:
+    branches: [qa/tenant107-artifact-d5e9260]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CANDIDATE_SHA: d5e92609823a56affdc7dae12e6936d453d71082
+      PROD_BASELINE: 2ca93fd2d447f757fbc47643bfff29738f9772dd
+      NODE_ENV: development
+      APP_ENV: development
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d5e92609823a56affdc7dae12e6936d453d71082
+          persist-credentials: false
+      - name: Verify immutable source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test -z "$(git status --porcelain)"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Compile affected API and admin portal only
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter @workspace/api-server build
+          pnpm --filter @workspace/admin-portal build
+          mkdir -p artifacts/api-server/dist/public
+          cp -a artifacts/admin-portal/dist/public/. artifacts/api-server/dist/public/
+          node scripts/verify-hostinger-release.mjs
+          diff -qr artifacts/admin-portal/dist/public artifacts/api-server/dist/public
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - name: Package candidate evidence without runtime credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p candidate-evidence
+          if find artifacts/api-server/dist artifacts/admin-portal/dist -type f \( -name '.hostinger-runtime-env.json' -o -name '.env' -o -name 'secret.bin' -o -name 'secret.enc' \) -print -quit | grep -q .; then
+            echo 'Forbidden runtime credential file detected'; exit 1
+          fi
+          if grep -qIrE -- '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----|"private_key"[[:space:]]*:[[:space:]]*"-----BEGIN' artifacts/api-server/dist artifacts/admin-portal/dist; then
+            echo 'Forbidden private credential pattern detected'; exit 1
+          fi
+          find artifacts/api-server/dist artifacts/admin-portal/dist -type f -print0 | sort -z | xargs -0 sha256sum > candidate-evidence/files.sha256
+          printf 'candidate=%s\nbaseline=%s\nrun=%s\nnode=%s\npnpm=%s\n' "$CANDIDATE_SHA" "$PROD_BASELINE" "$GITHUB_RUN_ID" "$(node --version)" "$(pnpm --version)" > candidate-evidence/provenance.txt
+          tar -czf candidate-evidence/tenant107-dist.tar.gz artifacts/api-server/dist artifacts/admin-portal/dist
+          (cd candidate-evidence && sha256sum tenant107-dist.tar.gz files.sha256 provenance.txt > package.sha256)
+          cat candidate-evidence/provenance.txt candidate-evidence/package.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tenant107-d5e9260-candidate-evidence
+          path: candidate-evidence/
+          if-no-files-found: error
+          retention-days: 14
