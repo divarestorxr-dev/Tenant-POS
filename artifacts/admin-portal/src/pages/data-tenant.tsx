@@ -316,6 +316,7 @@ type PreviewTenantRow = {
   contractEndDate: string | null;
   notes: string | null;
   isNew: boolean;
+  isAmbiguous?: boolean;
 };
 
 async function fetchSheetSyncConfig(): Promise<SheetSyncConfig> {
@@ -343,7 +344,7 @@ async function previewFromSheet(spreadsheetId: string, sheetName: string): Promi
   return res.json() as Promise<{ tenants: PreviewTenantRow[]; totalRows: number }>;
 }
 
-async function importFromSheet(spreadsheetId: string, sheetName: string, mode: "upsert" | "insert_only"): Promise<{ inserted: number; updated: number; skipped: number; totalRows: number; protectedContractDates?: number }> {
+async function importFromSheet(spreadsheetId: string, sheetName: string, mode: "upsert" | "insert_only"): Promise<{ inserted: number; updated: number; skipped: number; totalRows: number; protectedContractDates?: number; ambiguousRows?: number }> {
   const res = await apiFetch(`${BASE}/api/tenant-sheet-sync/import`, {
     method: "POST", credentials: "include",
     headers: { "Content-Type": "application/json" },
@@ -353,7 +354,7 @@ async function importFromSheet(spreadsheetId: string, sheetName: string, mode: "
     const err = await res.json().catch(() => ({}));
     throw new Error((err as { error?: string }).error ?? "Gagal mengimpor data");
   }
-  return res.json() as Promise<{ inserted: number; updated: number; skipped: number; totalRows: number; protectedContractDates?: number }>;
+  return res.json() as Promise<{ inserted: number; updated: number; skipped: number; totalRows: number; protectedContractDates?: number; ambiguousRows?: number }>;
 }
 
 async function exportToSheet(spreadsheetId: string, sheetTitle?: string): Promise<{ exported: number }> {
@@ -621,7 +622,7 @@ export default function DataTenant() {
       setPreviewData(null);
       toast({
         title: "Import Selesai",
-        description: `${result.inserted} tenant baru ditambahkan, ${result.updated} diperbarui, ${result.skipped} dilewati dari total ${result.totalRows} baris.${result.protectedContractDates ? ` Tanggal kontrak ${result.protectedContractDates} tenant dengan booking aktif dipertahankan.` : ""}`,
+        description: `${result.inserted} tenant baru ditambahkan, ${result.updated} diperbarui, ${result.skipped} dilewati dari total ${result.totalRows} baris.${result.protectedContractDates ? ` Tanggal kontrak ${result.protectedContractDates} tenant dengan booking aktif dipertahankan.` : ""}${result.ambiguousRows ? ` ${result.ambiguousRows} baris dilewati karena identitas tenant tidak unik.` : ""}`,
       });
     },
     onError: (e: Error) => toast({ title: "Gagal Import", description: e.message, variant: "destructive" }),
@@ -2053,7 +2054,8 @@ export default function DataTenant() {
                         <span className="text-xs font-medium">{previewData.length} baris ditemukan</span>
                         <div className="flex gap-3 text-xs">
                           <span className="text-green-600 font-medium">{previewData.filter((r) => r.isNew).length} baru</span>
-                          <span className="text-amber-600 font-medium">{previewData.filter((r) => !r.isNew).length} akan diperbarui</span>
+                          <span className="text-amber-600 font-medium">{previewData.filter((r) => !r.isNew && !r.isAmbiguous).length} akan diperbarui</span>
+                          {previewData.some((r) => r.isAmbiguous) && <span className="text-red-600 font-medium">{previewData.filter((r) => r.isAmbiguous).length} ambigu — dilewati</span>}
                         </div>
                       </div>
                       <div className="overflow-x-auto max-h-48">
@@ -2070,14 +2072,14 @@ export default function DataTenant() {
                           </thead>
                           <tbody className="divide-y">
                             {previewData.map((row, i) => (
-                              <tr key={i} className={row.isNew ? "bg-green-50/50" : "bg-amber-50/30"}>
+                              <tr key={i} className={row.isAmbiguous ? "bg-red-50/50" : row.isNew ? "bg-green-50/50" : "bg-amber-50/30"}>
                                 <td className="px-3 py-1.5">
                                   <span className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium border ${
-                                    row.isNew
+                                    row.isAmbiguous ? "bg-red-100 text-red-700 border-red-200" : row.isNew
                                       ? "bg-green-100 text-green-700 border-green-200"
                                       : "bg-amber-100 text-amber-700 border-amber-200"
                                   }`}>
-                                    {row.isNew ? "Baru" : "Update"}
+                                    {row.isAmbiguous ? "Ambigu" : row.isNew ? "Baru" : "Update"}
                                   </span>
                                 </td>
                                 <td className="px-3 py-1.5 font-medium">{row.businessName}</td>

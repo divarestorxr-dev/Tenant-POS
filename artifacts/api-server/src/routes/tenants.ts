@@ -282,16 +282,19 @@ router.put("/tenants/:id", async (req, res) => {
 
       let bookingChange: { id: number; before: { startDate: string | null; endDate: string | null }; after: { startDate: string; endDate: string } } | null = null;
       if (writesDates) {
-        if (!isConcreteSite(before.siteId)) {
-          throw new ContractWindowError(409, "Lokasi tenant harus valid sebelum memperbarui periode kontrak");
-        }
         const siteId = before.siteId;
+        // ALL can include legacy tenants without a location. Lock the tenant row
+        // (already acquired above) and inspect all linked active bookings before
+        // permitting a master-only change. Never infer or assign a location.
         const bookings = await tx.select().from(tenantBookingsTable).where(and(
           eq(tenantBookingsTable.tenantId, id),
-          eq(tenantBookingsTable.siteId, siteId),
+          isConcreteSite(siteId) ? eq(tenantBookingsTable.siteId, siteId) : undefined,
           inArray(tenantBookingsTable.contractStatus, ACTIVE_CONTRACT_STATUSES),
           inArray(tenantBookingsTable.bookingStatus, ACTIVE_BOOKING_STATUSES),
         )).orderBy(desc(tenantBookingsTable.id)).for("update");
+        if (!isConcreteSite(siteId) && (siteId !== null || bookings.length > 0)) {
+          throw new ContractWindowError(409, "Booking aktif memerlukan lokasi tenant yang valid");
+        }
         const booking = bookings[0];
         const currentStart = booking?.startDate ?? before.contractStartDate;
         const currentEnd = booking?.endDate ?? before.contractEndDate;
@@ -309,6 +312,9 @@ router.put("/tenants/:id", async (req, res) => {
           throw new ContractWindowError(400, "Periode kontrak tidak valid; tanggal selesai harus setelah tanggal mulai");
         }
         if (booking && (startDate !== booking.startDate || endDate !== booking.endDate)) {
+          if (!isConcreteSite(siteId)) {
+            throw new ContractWindowError(409, "Booking aktif memerlukan lokasi tenant yang valid");
+          }
           if (bookings.length !== 1) {
             throw new ContractWindowError(409, "Lebih dari satu booking aktif; pilih kontrak yang benar melalui Booking Tenant");
           }

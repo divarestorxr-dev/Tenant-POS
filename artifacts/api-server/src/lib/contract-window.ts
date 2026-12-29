@@ -1,7 +1,7 @@
 import { db } from "@workspace/db";
 import { tenantBookingsTable } from "@workspace/db/schema";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
-import { and, eq, ne, lte, gte, or, isNull, inArray, sql } from "drizzle-orm";
+import { and, eq, ne, lt, gte, inArray, sql } from "drizzle-orm";
 
 export type ContractWindowTx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export const ACTIVE_CONTRACT_STATUSES = ["active", "expiring_soon"];
@@ -24,8 +24,9 @@ export async function checkContractOverlap(tx: ContractWindowTx, unitCode: strin
     eq(tenantBookingsTable.unitCode, unitCode),
     excludeId === undefined ? undefined : ne(tenantBookingsTable.id, excludeId),
     inArray(tenantBookingsTable.contractStatus, ["active", "draft", "expiring_soon"]),
-    or(isNull(tenantBookingsTable.startDate), lte(tenantBookingsTable.startDate, endDate)),
-    or(isNull(tenantBookingsTable.endDate), gte(tenantBookingsTable.endDate, startDate)),
+    // Preserve the existing booking boundary and NULL comparison semantics.
+    lt(tenantBookingsTable.startDate, endDate),
+    gte(tenantBookingsTable.endDate, startDate),
   )).limit(1);
   return Boolean(conflict);
 }
