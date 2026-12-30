@@ -487,15 +487,9 @@ async function runMonthlyInvoiceGeneration(): Promise<number> {
   for (const b of rows) {
     if (!b.start_date) continue;
 
-    const endDatePeriods = b.end_date
+    const durationMonths = b.end_date
       ? countContractBillingPeriods(b.start_date, b.end_date)
-      : null;
-    let durationMonths = Number(b.duration_months ?? 0);
-    if (durationMonths > 0 && endDatePeriods) {
-      durationMonths = Math.min(durationMonths, endDatePeriods);
-    } else if (!durationMonths && endDatePeriods) {
-      durationMonths = endDatePeriods;
-    }
+      : Number(b.duration_months ?? 0);
     if (durationMonths <= 0) continue;
 
     const rentAmount = Number(b.rent_amount ?? 0);

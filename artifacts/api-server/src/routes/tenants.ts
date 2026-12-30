@@ -1,3 +1,4 @@
+import { countContractBillingPeriods } from "../lib/auto-invoice";
 import { Router, type IRouter } from "express";
 import { db } from "@workspace/db";
 import {
@@ -332,7 +333,7 @@ router.put("/tenants/:id", async (req, res) => {
             throw new ContractWindowError(409, "Unit sudah dibooking pada periode yang sama");
           }
           const [updatedBooking] = await tx.update(tenantBookingsTable)
-            .set({ startDate, endDate, updatedAt: new Date() })
+            .set({ startDate, endDate, durationMonths: countContractBillingPeriods(startDate, endDate), updatedAt: new Date() })
             .where(and(eq(tenantBookingsTable.id, booking.id), eq(tenantBookingsTable.tenantId, id), eq(tenantBookingsTable.siteId, siteId)))
             .returning({ id: tenantBookingsTable.id });
           if (!updatedBooking) throw new ContractWindowError(409, "Booking berubah; muat ulang data tenant");
