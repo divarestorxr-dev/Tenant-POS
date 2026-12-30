@@ -227,6 +227,7 @@ router.get("/bookings", async (req, res) => {
 
     const enriched = rows.map((r) => ({
       ...r,
+      durationMonths: r.startDate && r.endDate ? countContractBillingPeriods(r.startDate, r.endDate) : r.durationMonths,
       contractStatus: computeContractStatus(r),
     }));
 
@@ -266,6 +267,7 @@ router.post("/bookings", async (req, res) => {
     }
     const data = {
       ...parsed.data,
+      ...(parsed.data.startDate && parsed.data.endDate ? { durationMonths: countContractBillingPeriods(parsed.data.startDate, parsed.data.endDate) } : {}),
       siteId,
       orderNumber: parsed.data.orderNumber?.trim() || autoOrderNumber,
     };
@@ -403,7 +405,7 @@ router.get("/bookings/:id", async (req, res) => {
       res.status(404).json({ error: "Kontrak tidak ditemukan" });
       return;
     }
-    res.json({ ...row, contractStatus: computeContractStatus(row) });
+    res.json({ ...row, durationMonths: row.startDate && row.endDate ? countContractBillingPeriods(row.startDate, row.endDate) : row.durationMonths, contractStatus: computeContractStatus(row) });
   } catch (err) {
     req.log.error(err, "Failed to get booking");
     res.status(500).json({ error: "Gagal mengambil kontrak" });
@@ -449,7 +451,13 @@ router.put("/bookings/:id", async (req, res) => {
       const [tenant] = await tx.select({ siteId: tenantsTable.siteId }).from(tenantsTable)
         .where(and(eq(tenantsTable.id, parsed.data.tenantId), eq(tenantsTable.siteId, siteId))).for("update");
       if (!tenant) throw new ContractWindowError(404, "Tenant tidak ditemukan pada lokasi kontrak");
-      const data = { ...parsed.data, siteId };
+      const startDate = parsed.data.startDate === undefined ? before.startDate : parsed.data.startDate;
+      const endDate = parsed.data.endDate === undefined ? before.endDate : parsed.data.endDate;
+      const data = {
+        ...parsed.data,
+        ...(startDate && endDate ? { durationMonths: countContractBillingPeriods(startDate, endDate) } : {}),
+        siteId,
+      };
       if (data.unitCode && data.startDate && data.endDate &&
           await checkContractOverlap(tx, data.unitCode, data.startDate, data.endDate, siteId, id)) {
         throw new ContractWindowError(409, "Unit sudah dibooking pada periode yang sama");

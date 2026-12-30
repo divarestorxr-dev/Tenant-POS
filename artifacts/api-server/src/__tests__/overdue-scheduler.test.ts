@@ -1,8 +1,8 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { db } from "@workspace/db";
-import { tenantInvoicesTable, waLogsTable } from "@workspace/db/schema";
+import { tenantInvoicesTable, tenantPaymentsTable, waLogsTable } from "@workspace/db/schema";
 import { eq, inArray } from "drizzle-orm";
-import { createTenant, createTestInvoice, cleanupTestData } from "./helpers/factory";
+import { createTenant, createBooking, createTestInvoice, createTestPayment, cleanupTestData } from "./helpers/factory";
 
 vi.mock("../lib/whatsapp", () => ({
   sendInvoiceNotification: vi.fn().mockResolvedValue({ ok: true, skipped: false }),
@@ -13,8 +13,57 @@ vi.mock("../lib/whatsapp", () => ({
   notifyAdminGroup: vi.fn().mockResolvedValue({ ok: true, skipped: true }),
 }));
 
-import { runMonthlyDailyReminderCheck, runOverdueCheck } from "../lib/overdue-scheduler";
+import { runMonthlyInvoiceGeneration, runMonthlyDailyReminderCheck, runOverdueCheck } from "../lib/overdue-scheduler";
 import { sendDueReminder, sendOverdueReminder } from "../lib/whatsapp";
+
+describe("invoice schedule follows canonical contract window", () => {
+  const tenantIds: number[] = [];
+  afterEach(async () => {
+    await cleanupTestData(tenantIds.splice(0));
+  });
+
+  it("fills only the missing extension period despite stale duration, preserves paid invoice and payment, and is idempotent", async () => {
+    const now = new Date();
+    const date = (monthDelta: number, day: number) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + monthDelta, day)).toISOString().slice(0, 10);
+    const startDate = date(0, 1);
+    const oldEnd = date(1, 0);
+    const nextStart = date(1, 1);
+    const extendedEnd = date(2, 0);
+    const tenant = await createTenant({ status: "active", phone: null });
+    tenantIds.push(tenant.id);
+    const booking = await createBooking(tenant.id, {
+      startDate, endDate: extendedEnd, durationMonths: 1, rentAmount: "5000000",
+    });
+    const oldInvoice = await createTestInvoice(tenant.id, booking.id, {
+      periodStart: startDate, periodEnd: oldEnd, dueDate: date(0, 6),
+      status: "paid", paidAmount: "5000000", outstandingAmount: "0",
+    });
+    const payment = await createTestPayment(tenant.id, booking.id, { invoiceId: oldInvoice.id });
+    await runMonthlyInvoiceGeneration();
+    const first = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.bookingId, booking.id));
+    expect(first).toHaveLength(2);
+    expect(first.find(i => i.id === oldInvoice.id)).toEqual(oldInvoice);
+    expect(first.find(i => i.periodStart === nextStart)).toMatchObject({
+      periodEnd: extendedEnd, rentAmount: booking.rentAmount,
+    });
+    expect((await db.select().from(tenantPaymentsTable).where(eq(tenantPaymentsTable.id, payment.id)))[0]).toEqual(payment);
+    await runMonthlyInvoiceGeneration();
+    expect(await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.bookingId, booking.id))).toHaveLength(2);
+  });
+
+  it("does not create periods beyond a shortened contract despite a larger stored duration", async () => {
+    const now = new Date();
+    const startDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString().slice(0, 10);
+    const endDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).toISOString().slice(0, 10);
+    const tenant = await createTenant({ status: "active", phone: null });
+    tenantIds.push(tenant.id);
+    const booking = await createBooking(tenant.id, { startDate, endDate, durationMonths: 3 });
+    await runMonthlyInvoiceGeneration();
+    const invoices = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.bookingId, booking.id));
+    expect(invoices).toHaveLength(1);
+    expect(invoices[0]).toMatchObject({ periodStart: startDate, periodEnd: endDate });
+  });
+});
 
 describe("overdue invoice scheduler", () => {
   let tenantIds: number[] = [];
