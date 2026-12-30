@@ -127,7 +127,7 @@ describe("Fase 1+8 — Tenant CRUD & Validasi", () => {
         const siteId = await getSite();
         const tenant = await createTestTenant({ siteId, contractStartDate: start, contractEndDate: oldEnd, defaultRentAmount: "123456", defaultServiceChargeAmount: "1000", defaultElectricityChargeAmount: "2000", defaultWaterChargeAmount: "3000", defaultOtherChargeAmount: "4000", defaultTrashChargeAmount: "5000", areaName: "QA Area", status: "aktif" });
         const unit = await createTestUnit({ siteId, unitCode: "QA-WINDOW-" + tenant.id, defaultRentAmount: "123456" });
-        const booking = await createTestBooking(tenant.id, { siteId, unitCode: "QA-WINDOW-" + tenant.id, startDate: start, endDate: oldEnd });
+        const booking = await createTestBooking(tenant.id, { siteId, unitCode: "QA-WINDOW-" + tenant.id, startDate: start, endDate: oldEnd, durationMonths: 6 });
         const invoice = await createTestInvoice(tenant.id, booking.id, { siteId });
         const payment = await createTestPayment(tenant.id, booking.id, { siteId });
         const response = await owner.put("/api/tenants/" + tenant.id).set("x-site-id", String(siteId)).send(payload(tenant));
@@ -142,7 +142,7 @@ describe("Fase 1+8 — Tenant CRUD & Validasi", () => {
         const detail = await owner.get("/api/tenants/" + tenant.id).set("x-site-id", String(siteId));
         expect(detail.body.contractEndDate).toBe(newEnd);
         const [actualBooking] = await db.select().from(tenantBookingsTable).where(eq(tenantBookingsTable.id, booking.id));
-        expect(actualBooking).toEqual({ ...booking, endDate: newEnd, updatedAt: actualBooking.updatedAt });
+        expect(actualBooking).toEqual({ ...booking, endDate: newEnd, durationMonths: 7, updatedAt: actualBooking.updatedAt });
         const [actualInvoice] = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.id, invoice.id));
         expect(actualInvoice).toEqual(invoice);
         expect((await db.select().from(tenantPaymentsTable).where(eq(tenantPaymentsTable.id, payment.id)))[0]).toEqual(payment);
@@ -173,10 +173,12 @@ describe("Fase 1+8 — Tenant CRUD & Validasi", () => {
         contractStatus: "draft", rentAmount: "0", totalAmount: "0" };
       const create = await owner.post("/api/bookings").set("x-site-id", String(siteId)).send(body);
       expect(create.status, JSON.stringify(create.body)).toBe(201);
+      expect(create.body.durationMonths).toBe(7);
       track("bookings", create.body.id);
       const update = await owner.put("/api/bookings/" + create.body.id).set("x-site-id", String(siteId)).send(body);
       expect(update.status, JSON.stringify(update.body)).toBe(200);
       expect(update.body.endDate).toBe(newEnd);
+      expect(update.body.durationMonths).toBe(7);
       const conflict = await owner.put("/api/bookings/" + create.body.id).set("x-site-id", String(siteId)).send({ ...body, endDate: "2027-02-01" });
       expect(conflict.status).toBe(409);
     });

@@ -9,6 +9,7 @@ import { eq, asc, desc, and, inArray, sql } from "drizzle-orm";
 import { requireAnyRole } from "../middlewares/auth";
 import { logAudit } from "../lib/audit";
 import { sseBroker } from "../lib/sse-broker";
+import { countContractBillingPeriods } from "../lib/auto-invoice";
 
 import { siteScope, isConcreteSite, retainsRecordSite, retainsRecordCompany, ACTIVE_CONTRACT_STATUSES, ACTIVE_BOOKING_STATUSES, ContractWindowError, lockContractSite, checkContractOverlap } from "../lib/contract-window";
 
@@ -332,7 +333,7 @@ router.put("/tenants/:id", async (req, res) => {
             throw new ContractWindowError(409, "Unit sudah dibooking pada periode yang sama");
           }
           const [updatedBooking] = await tx.update(tenantBookingsTable)
-            .set({ startDate, endDate, updatedAt: new Date() })
+            .set({ startDate, endDate, durationMonths: countContractBillingPeriods(startDate, endDate), updatedAt: new Date() })
             .where(and(eq(tenantBookingsTable.id, booking.id), eq(tenantBookingsTable.tenantId, id), eq(tenantBookingsTable.siteId, siteId)))
             .returning({ id: tenantBookingsTable.id });
           if (!updatedBooking) throw new ContractWindowError(409, "Booking berubah; muat ulang data tenant");

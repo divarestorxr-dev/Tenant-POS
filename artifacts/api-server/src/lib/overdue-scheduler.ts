@@ -298,7 +298,7 @@ function formatPeriodLabel(
  * menggunakan ON CONFLICT DO NOTHING (tidak duplikat invoice yang sudah ada).
  * @returns Jumlah invoice baru yang berhasil dibuat.
  */
-async function runMonthlyInvoiceGeneration(): Promise<number> {
+export async function runMonthlyInvoiceGeneration(): Promise<number> {
   logger.info("[scheduler] Menjalankan pembuatan invoice bulanan otomatis...");
 
   const result = await db.execute(sql`
@@ -343,15 +343,11 @@ async function runMonthlyInvoiceGeneration(): Promise<number> {
   for (const b of rows) {
     if (!b.start_date) continue;
 
-    const endDatePeriods = b.end_date
+    // Canonical dated contracts override stale duration metadata (including
+    // existing extensions). Open-ended legacy bookings retain their stored duration.
+    const durationMonths = b.end_date
       ? countContractBillingPeriods(b.start_date, b.end_date)
-      : null;
-    let durationMonths = Number(b.duration_months ?? 0);
-    if (durationMonths > 0 && endDatePeriods) {
-      durationMonths = Math.min(durationMonths, endDatePeriods);
-    } else if (!durationMonths && endDatePeriods) {
-      durationMonths = endDatePeriods;
-    }
+      : Number(b.duration_months ?? 0);
     if (durationMonths <= 0) continue;
 
     const rentAmount = Number(b.rent_amount ?? 0);
