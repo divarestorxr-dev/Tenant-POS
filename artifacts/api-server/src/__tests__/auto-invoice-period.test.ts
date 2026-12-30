@@ -27,3 +27,14 @@ describe("auto-invoice contract anniversary periods", () => {
     expect(countContractBillingPeriods("2026-09-24", "2026-09-24")).toBe(1);
   });
 });
+
+ describe('contract extension billing periods', () => {
+  it('extends July through January without retaining the old six-month cap', () => {
+    expect(countContractBillingPeriods('2026-07-01', '2026-12-31')).toBe(6);
+    expect(countContractBillingPeriods('2026-07-01', '2027-01-31')).toBe(7);
+  });
+  it('shortens the billing window and rejects reversed dates', () => {
+    expect(countContractBillingPeriods('2026-07-01', '2026-11-30')).toBe(5);
+    expect(countContractBillingPeriods('2026-07-01', '2026-06-30')).toBe(0);
+  });
+});

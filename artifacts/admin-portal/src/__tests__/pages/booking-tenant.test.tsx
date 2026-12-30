@@ -1,6 +1,6 @@
 import React from "react";
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import { renderWithProviders, withUser } from "@/test/render-utils";
 
 vi.mock("@/contexts/site-context", () => ({
@@ -86,7 +86,9 @@ describe("Fase 2 — Halaman Booking Tenant (Frontend)", () => {
     renderWithProviders(<BookingTenant />, { user: withUser() });
 
     await waitFor(() => {
-      expect(screen.getByText("Toko Maju")).toBeInTheDocument();
+      const row = screen.getByRole("row", { name: /Toko Maju/ });
+      expect(within(row).getByText("Toko Maju")).toBeInTheDocument();
+      expect(within(row).getByText("A01", { exact: false })).toBeInTheDocument();
     }, { timeout: 5000 });
   });
 
@@ -96,7 +98,8 @@ describe("Fase 2 — Halaman Booking Tenant (Frontend)", () => {
     renderWithProviders(<BookingTenant />, { user: withUser() });
 
     await waitFor(() => {
-      expect(screen.getByText("Toko Maju")).toBeInTheDocument();
+      const row = screen.getByRole("row", { name: /Toko Maju/ });
+      expect(within(row).getByText("Aktif", { exact: true })).toBeInTheDocument();
     }, { timeout: 5000 });
   });
 });
