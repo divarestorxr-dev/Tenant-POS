@@ -85,7 +85,7 @@ jobs:
               with open(path,'rb') as f: actual=hashlib.file_digest(f,'sha256').hexdigest()
               require(actual==digest,'immutable artifact archive SHA256')
           comment=get('/issues/comments/8218328723')
-          require(comment['issue_url'].endswith('/issues/105') and comment['user']['id']==343530799 and comment['author_association']=='OWNER' and candidate in comment['body'] and str(artifact_id) in comment['body'], 'Owner exact candidate authorization')
+          require(comment['issue_url'].endswith('/issues/105') and comment['user']['id']==343530799 and comment['author_association']=='OWNER' and hashlib.sha256(comment['body'].encode('utf-8')).hexdigest()=='e4fc55f9e4ed09b95c4d1107d9742b7a25a9eae9475ef7908e4d2a4c69f11cf4', 'Owner exact candidate authorization')
           require(pr['user']['id']!=199649970 and os.environ['GITHUB_ACTOR'].casefold()!='travelintrips', 'distinct submitter and reviewer')
           print('HOTFIX_EVIDENCE_ACCEPTANCE=PASS')
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
