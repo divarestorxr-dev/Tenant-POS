@@ -1,0 +1,127 @@
+name: Tenant 107 exact artifact runtime smoke
+on:
+  push:
+    branches: [qa/tenant107-runtime-3687c6d]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  isolated-artifact-smoke:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: tenant107_artifact_smoke
+        ports:
+          - 65432:5432
+        options: >-
+          --health-cmd="pg_isready -U ci -d tenant107_artifact_smoke"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      CANDIDATE_SHA: 3687c6da4c17c23583150ae2e1cba4296602394f
+      NODE_ENV: development
+      APP_ENV: development
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 3687c6da4c17c23583150ae2e1cba4296602394f
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 10.33.0
+          run_install: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.24.0
+          cache: pnpm
+      - name: Install runtime dependencies from exact source lock
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          pnpm install --frozen-lockfile
+          git diff --exit-code
+      - name: Download and verify immutable artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tenant107"
+          curl --fail --silent --show-error --location --max-time 90 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/divarestorxr-dev/Tenant-POS/actions/artifacts/18233860986/zip" \
+            -o "$RUNNER_TEMP/tenant107/artifact.zip"
+          cd "$RUNNER_TEMP/tenant107"
+          echo 'f2cf377027c6d55dd4dda4aad5545bc010cab20f95ac3c4f3d5287898aa43186  artifact.zip' | sha256sum -c
+          unzip -q artifact.zip
+          sha256sum -c package.sha256
+          grep -Fx "candidate=$CANDIDATE_SHA" provenance.txt
+          grep -Fx "baseline=6dcaa25ab9b07770215ff7b96edb10d1e842fdf7" provenance.txt
+          grep -Fx 'build_NODE_ENV=production' provenance.txt
+          grep -Fx 'build_ENABLE_DEV_LOGIN=false' provenance.txt
+          cd "$GITHUB_WORKSPACE"
+          test ! -e artifacts/api-server/dist
+          test ! -e artifacts/admin-portal/dist
+          tar -xzf "$RUNNER_TEMP/tenant107/tenant107-dist.tar.gz"
+          sha256sum -c "$RUNNER_TEMP/tenant107/files.sha256" > "$RUNNER_TEMP/tenant107/manifest-result.txt"
+          test "$(wc -l < "$RUNNER_TEMP/tenant107/manifest-result.txt")" -eq 223
+          diff -qr artifacts/admin-portal/dist/public artifacts/api-server/dist/public
+      - name: Start exact packaged runtime and perform read-only HTTP smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          export BASE=http://127.0.0.1:18771
+          session_secret="$(openssl rand -hex 32)"
+          env -i PATH="$PATH" HOME="$HOME" NODE_ENV=production APP_ENV=development \
+            PORT=18771 DATABASE_URL=postgresql://ci:ci@127.0.0.1:65432/tenant107_artifact_smoke \
+            SESSION_SECRET="$session_secret" ENABLE_DEV_LOGIN=false \
+            TENANT_POS_BACKGROUND_MODE=on-demand RUN_DB_MIGRATIONS_ON_STARTUP=false \
+            DEPLOY_COMMIT_SHA="$CANDIDATE_SHA" LOG_LEVEL=info \
+            node scripts/hostinger-start.mjs > "$RUNNER_TEMP/tenant107/server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl --silent --fail --max-time 3 "$BASE/api/healthz/db" > /dev/null; then break; fi
+            if ! kill -0 "$pid" 2>/dev/null; then cat "$RUNNER_TEMP/tenant107/server.log"; exit 1; fi
+            sleep 1
+          done
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFile } from 'node:fs/promises';
+          import { createHash } from 'node:crypto';
+          const sha = b => createHash('sha256').update(b).digest('hex');
+          const base = process.env.BASE;
+          const get = async p => fetch(base+p, { signal: AbortSignal.timeout(10000) });
+          let r=await get('/api/healthz');
+          assert.equal(r.status,200);
+          assert.equal(r.headers.get('x-cst-commit-sha'),process.env.CANDIDATE_SHA);
+          let h=await r.json();
+          assert.equal(h.ok,true); assert.equal(h.database.host,'127.0.0.1');
+          assert.equal(h.database.port,65432); assert.equal(h.database.source,'DATABASE_URL');
+          assert.equal(h.backgroundWork.mode,'on-demand'); assert.equal(h.notifications.fonnteConfigured,false);
+          console.log('HEALTH_SHA_LOOPBACK_WORKERS_ON_DEMAND=PASS');
+          r=await get('/api/healthz/db'); assert.equal(r.status,200); assert.equal((await r.json()).ok,true);
+          console.log('DISPOSABLE_DB_HEALTH=PASS');
+          r=await get('/api/auth/dev-login-enabled'); assert.equal(r.status,200); assert.equal((await r.json()).enabled,false);
+          console.log('DEV_LOGIN_DISABLED=PASS');
+          r=await get('/api/tenants'); assert.equal(r.status,401);
+          console.log('ANONYMOUS_TENANTS_DENIED=PASS');
+          const html=await readFile('artifacts/admin-portal/dist/public/index.html');
+          for(const route of ['/','/data-tenant']){
+            r=await get(route); assert.equal(r.status,200); assert.equal(sha(Buffer.from(await r.arrayBuffer())),sha(html));
+          }
+          const assets=[...html.toString().matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map(x=>x[1]);
+          assert.ok(assets.length);
+          for(const asset of assets){
+            r=await get(asset); assert.equal(r.status,200); assert.equal(sha(Buffer.from(await r.arrayBuffer())),sha(await readFile('artifacts/admin-portal/dist/public'+asset)));
+          }
+          console.log('EXACT_PORTAL_SHELL_AND_REFERENCED_ASSETS=PASS count='+assets.length);
+          JS
+          sha256sum -c "$RUNNER_TEMP/tenant107/files.sha256" >/dev/null
+          echo 'EXACT_ARTIFACT_RUNTIME_READONLY_SMOKE=PASS'
