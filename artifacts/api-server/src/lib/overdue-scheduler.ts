@@ -13,6 +13,17 @@ let _started = false;
 // Eksekusi rutin sekali sehari pukul 08:00 WIB (01:00 UTC).
 const SCHEDULE_HOURS_UTC = [1];
 
+/** Earliest dispatch time in Asia/Jakarta (UTC+7), independent of server TZ. */
+export function isScheduledWaTime(now = new Date()): boolean {
+  return (now.getUTCHours() + 7) % 24 >= 8;
+}
+
+function deferScheduledWaBefore08(now = new Date()): boolean {
+  if (isScheduledWaTime(now)) return false;
+  logger.info("[scheduler] WA ditunda sampai 08:00 WIB; claim tetap utuh");
+  return true;
+}
+
 let _lastRunDateKey = ""; // format: "YYYY-MM-DD-HH"
 
 // ─── Status tracker (diakses oleh route /blast-tagihan/status) ────────────────
@@ -219,7 +230,7 @@ export function startOverdueScheduler(): void {
       const wibMs = 7 * 60 * 60 * 1000;
       const nowWib = new Date(now.getTime() + wibMs);
       const hourWib = nowWib.getUTCHours();
-      if (hourWib >= 8) {
+      if (isScheduledWaTime(now)) {
         logger.info(
           { hourWib },
           "[scheduler] Startup setelah jadwal 08:00 WIB — menjalankan catch-up harian...",
@@ -385,6 +396,7 @@ async function runMonthlyInvoiceGeneration(): Promise<number> {
  * akan dikirim sekarang.
  */
 export async function runInvoiceNotificationCheck(): Promise<number> {
+  if (deferScheduledWaBefore08()) return 0;
   logger.info("[scheduler] Menjalankan cek kirim tagihan awal periode...");
 
   const invoices = await db
@@ -422,6 +434,7 @@ export async function runInvoiceNotificationCheck(): Promise<number> {
 
   for (const invoice of invoices) {
     const now = new Date();
+    if (deferScheduledWaBefore08(now)) break;
 
     // Atomic claim: UPDATE hanya jika invoiceNotifiedAt masih NULL.
     // Jika proses lain sudah claim (multi-instance atau restart bersamaan),
@@ -465,6 +478,11 @@ export async function runInvoiceNotificationCheck(): Promise<number> {
     const paymentLink = await buildPaymentLink(invoice.paymentToken);
 
     try {
+      // A slow query must not let a previous day's run dispatch after midnight.
+      if (deferScheduledWaBefore08()) {
+        await releaseInvoiceNotificationClaim(invoice.id, now);
+        break;
+      }
       const result = await sendInvoiceNotification({
         ownerName: invoice.ownerName,
         businessName: invoice.businessName,
@@ -564,6 +582,7 @@ export async function runInvoiceNotificationCheck(): Promise<number> {
  */
 export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: number; h1: number }> {
   const nowUtc = new Date();
+  if (deferScheduledWaBefore08(nowUtc)) return { h7: 0, h3: 0, h1: 0 };
   const wibMs = 7 * 60 * 60 * 1000;
   const nowWib = new Date(nowUtc.getTime() + wibMs);
   const yearWib = nowWib.getUTCFullYear();
@@ -614,6 +633,7 @@ export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: 
   const counts = { h7: 0, h3: 0, h1: 0 };
 
   for (const invoice of invoices) {
+    if (deferScheduledWaBefore08()) break;
     const dueDate = invoice.dueDate ? new Date(invoice.dueDate + "T00:00:00Z") : null;
     if (!dueDate) continue;
 
@@ -664,6 +684,11 @@ export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: 
     const paymentLink = await buildPaymentLink(invoice.paymentToken);
 
     try {
+      // A slow query must not let a previous day's run dispatch after midnight.
+      if (deferScheduledWaBefore08()) {
+        await releasePaymentReminderClaim(invoice.id, claimedAt);
+        break;
+      }
       const result = await sendDueReminder({
         ownerName: invoice.ownerName,
         businessName: invoice.businessName,
@@ -753,6 +778,7 @@ export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: 
 // ─── Overdue Reminder (sudah melewati jatuh tempo) ───────────────────────────
 
 export async function runOverdueCheck(): Promise<number> {
+  if (deferScheduledWaBefore08()) return 0;
   logger.info("[scheduler] Menjalankan cek invoice jatuh tempo...");
 
   const overdueInvoices = await db
@@ -803,6 +829,7 @@ export async function runOverdueCheck(): Promise<number> {
 
   for (const invoice of overdueInvoices) {
     const claimedAt = new Date();
+    if (deferScheduledWaBefore08(claimedAt)) break;
     const claimed = await db
       .update(tenantInvoicesTable)
       .set({
@@ -847,6 +874,11 @@ export async function runOverdueCheck(): Promise<number> {
     const paymentLink = await buildPaymentLink(invoice.paymentToken);
 
     try {
+      // A slow query must not let a previous day's run dispatch after midnight.
+      if (deferScheduledWaBefore08()) {
+        await releaseOverdueReminderClaim(invoice.id, claimedAt);
+        break;
+      }
       const result = await sendOverdueReminder({
         ownerName: invoice.ownerName,
         businessName: invoice.businessName,
