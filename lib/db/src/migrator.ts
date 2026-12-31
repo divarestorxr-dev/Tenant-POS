@@ -3958,3 +3958,24 @@ CREATE INDEX IF NOT EXISTS idx_consolidated_invoices_site_status
   `.trim(),
 });
 
+
+MIGRATIONS.push({
+  name: "0094_scheduled_admin_wa_outbox",
+  sql: `
+CREATE TABLE IF NOT EXISTS scheduled_admin_wa_outbox (
+  event_key text PRIMARY KEY,
+  invoice_id integer NOT NULL REFERENCES tenant_invoices(id) ON DELETE CASCADE,
+  group_jid text NOT NULL,
+  payload jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  message_at timestamptz,
+  lease_until timestamptz,
+  accepted_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_admin_wa_pending
+  ON scheduled_admin_wa_outbox(created_at) WHERE accepted_at IS NULL;
+-- Only the existing server DB owner/privileged connection can access this outbox.
+ALTER TABLE scheduled_admin_wa_outbox ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON scheduled_admin_wa_outbox FROM PUBLIC;
+  `.trim(),
+});

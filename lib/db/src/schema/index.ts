@@ -26,3 +26,5 @@ export * from "./blast-session-logs";
 export * from "./accounting-hub";
 export * from "./other-income";
 export * from "./consolidated-invoices";
+
+export * from "./scheduled-admin-wa-outbox";
