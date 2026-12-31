@@ -118,7 +118,10 @@ describe("overdue invoice scheduler", () => {
     tenantIds.push(tenant.id);
     const invoice = await createTestInvoice(tenant.id, undefined, {
       invoiceNumber: `INV-ADMIN-ROLLOVER-${today}`,
-      periodStart: today, periodEnd: new Date(Date.parse(today + "T00:00:00Z") + 29 * 86400000).toISOString().slice(0, 10),
+      // Use an already-started period so the real DB CURRENT_DATE eligibility
+      // remains true even if the runner is on yesterday's UTC date.
+      periodStart: new Date(Date.parse(today + "T00:00:00Z") - 86400000).toISOString().slice(0, 10),
+      periodEnd: new Date(Date.parse(today + "T00:00:00Z") + 29 * 86400000).toISOString().slice(0, 10),
       dueDate: today, status: "unpaid", outstandingAmount: "100000", invoiceNotifiedAt: null,
     });
     vi.setSystemTime(new Date(today + "T16:59:59Z"));
