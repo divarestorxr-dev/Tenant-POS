@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { db } from "@workspace/db";
-import { tenantInvoicesTable, waLogsTable } from "@workspace/db/schema";
+import { tenantInvoicesTable, waLogsTable, scheduledAdminOutboxTable } from "@workspace/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { createTenant, createTestInvoice, cleanupTestData } from "./helpers/factory";
 
@@ -10,17 +10,19 @@ vi.mock("../lib/whatsapp", () => ({
   sendDueReminder: vi.fn().mockResolvedValue({ ok: true, skipped: false }),
   getAdminNotifyPhones: vi.fn().mockResolvedValue([]),
   getSiteCompanyName: vi.fn().mockResolvedValue("Test Company"),
-  notifyAdminGroup: vi.fn().mockResolvedValue({ ok: true, skipped: true }),
+  notifyAdminGroup: vi.fn().mockResolvedValue({ ok: true, skipped: false }),
 }));
 
 import { isScheduledWaTime, runInvoiceNotificationCheck, runMonthlyDailyReminderCheck, runOverdueCheck } from "../lib/overdue-scheduler";
 import { sendInvoiceNotification, sendDueReminder, sendOverdueReminder, notifyAdminGroup } from "../lib/whatsapp";
+import { drainScheduledAdminGroups } from "../lib/scheduled-admin-outbox";
 
 describe("overdue invoice scheduler", () => {
   let tenantIds: number[] = [];
 
   beforeEach(() => {
     tenantIds = [];
+    vi.stubEnv("ADMIN_WA_GROUP", "12036341119221335@g.us");
     vi.clearAllMocks();
     // Keep the test clock on the real Jakarta date used by PostgreSQL.
     const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
@@ -36,12 +38,13 @@ describe("overdue invoice scheduler", () => {
       await cleanupTestData(tenantIds);
     } finally {
       vi.useRealTimers();
+      vi.unstubAllEnvs();
     }
   });
 
 
   it("defers all scheduled billing WA before 08 WIB without claims, then sends each once", async () => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
     const dateOffset = (days: number) =>
       new Date(Date.parse(today + "T00:00:00Z") + days * 86400000).toISOString().slice(0, 10);
     const tenant = await createTenant({ phone: "6281200000199", status: "active" });
@@ -106,6 +109,43 @@ describe("overdue invoice scheduler", () => {
     expect(vi.mocked(sendOverdueReminder).mock.calls.filter(([p]) => p.invoiceNumber === overdue.invoiceNumber)).toHaveLength(1);
     for (const invoice of [initial, due, overdue]) {
       expect(vi.mocked(notifyAdminGroup).mock.calls.filter(([p]) => p.invoiceId === invoice.id)).toHaveLength(1);
+    }
+  });
+
+  it("persists a rollover admin event and drains it once after 08 without clearing tenant claim", async () => {
+    const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
+    const tenant = await createTenant({ phone: "6281200000198", status: "active" });
+    tenantIds.push(tenant.id);
+    const invoice = await createTestInvoice(tenant.id, undefined, {
+      invoiceNumber: `INV-ADMIN-ROLLOVER-${today}`,
+      periodStart: today, periodEnd: new Date(Date.parse(today + "T00:00:00Z") + 29 * 86400000).toISOString().slice(0, 10),
+      dueDate: today, status: "unpaid", outstandingAmount: "100000", invoiceNotifiedAt: null,
+    });
+    vi.setSystemTime(new Date(today + "T16:59:59Z"));
+    const midnight = new Date(Date.parse(today + "T17:00:00Z"));
+    vi.mocked(sendInvoiceNotification).mockImplementation(async (params) => {
+      if (params.invoiceNumber === invoice.invoiceNumber) vi.setSystemTime(midnight);
+      return { ok: true, pending: true };
+    });
+    try {
+      await runInvoiceNotificationCheck();
+      const [queued] = await db.select().from(scheduledAdminOutboxTable).where(eq(scheduledAdminOutboxTable.invoiceId, invoice.id));
+      expect(queued?.acceptedAt).toBeNull();
+      expect(queued?.payload).toBeTruthy();
+      expect(vi.mocked(notifyAdminGroup).mock.calls.filter(([p]) => p.invoiceId === invoice.id)).toHaveLength(0);
+      await drainScheduledAdminGroups();
+      const [claimed] = await db.select().from(tenantInvoicesTable).where(eq(tenantInvoicesTable.id, invoice.id));
+      expect(claimed?.invoiceNotifiedAt).not.toBeNull();
+      vi.setSystemTime(new Date(midnight.getTime() + 8 * 3600000));
+      await Promise.all([drainScheduledAdminGroups(), drainScheduledAdminGroups()]);
+      await drainScheduledAdminGroups();
+      expect(vi.mocked(notifyAdminGroup).mock.calls.filter(([p]) => p.invoiceId === invoice.id)).toHaveLength(1);
+      const [accepted] = await db.select().from(scheduledAdminOutboxTable).where(eq(scheduledAdminOutboxTable.invoiceId, invoice.id));
+      expect(accepted?.acceptedAt).not.toBeNull();
+      expect(accepted?.payload).toBeNull();
+      expect(vi.mocked(sendInvoiceNotification).mock.calls.filter(([p]) => p.invoiceNumber === invoice.invoiceNumber)).toHaveLength(1);
+    } finally {
+      vi.mocked(sendInvoiceNotification).mockResolvedValue({ ok: true, skipped: false });
     }
   });
 
@@ -255,6 +295,7 @@ describe("daily reminder periode aktif", () => {
 
   beforeEach(() => {
     tenantIds = [];
+    vi.stubEnv("ADMIN_WA_GROUP", "12036341119221335@g.us");
     vi.clearAllMocks();
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-24T01:00:00.000Z"));
@@ -264,8 +305,7 @@ describe("daily reminder periode aktif", () => {
     if (tenantIds.length > 0) {
       await db.delete(waLogsTable).where(inArray(waLogsTable.tenantId, tenantIds)).catch(() => {});
     }
-    await cleanupTestData(tenantIds);
-    vi.useRealTimers();
+    try { await cleanupTestData(tenantIds); } finally { vi.useRealTimers(); vi.unstubAllEnvs(); }
   });
 
   it("mengirim reminder harian sebelum jatuh tempo dan tidak dobel di hari yang sama", async () => {

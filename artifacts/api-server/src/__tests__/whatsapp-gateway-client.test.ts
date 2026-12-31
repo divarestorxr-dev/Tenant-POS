@@ -167,6 +167,22 @@ describe("CST WA Gateway client", () => {
     });
   });
 
+  it("rechecks scheduled admin dispatch after asynchronous group lookup and before POST", async () => {
+    let permitted = true;
+    const fetchMock = vi.fn().mockImplementation(async (_url: string, _init: RequestInit) => {
+      permitted = false;
+      return new Response(JSON.stringify({ groups: [{
+        id: "group-rollover-unique", deviceId: "tenant-pos-01",
+        jid: "120363499999999998@g.us", subject: "Test", isActive: true,
+      }] }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await sendGatewayGroupText("120363499999999998@g.us", "Test", "scheduled:rollover", () => permitted);
+    expect(result).toMatchObject({ ok: false, error: "Scheduled admin dispatch deferred until 08:00 WIB" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("GET");
+  });
+
   it("does not send when the configured admin group is not available to the Tenant POS device", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
