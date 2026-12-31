@@ -172,12 +172,14 @@ async function sendMessage(phone: string, message: string): Promise<WaResult> {
   };
 }
 
-async function sendGroupMessage(groupJid: string, message: string): Promise<WaResult> {
+async function sendGroupMessage(groupJid: string, message: string, scheduled?: ScheduledAdminOptions): Promise<WaResult> {
   if (isWhatsappDeliveryDisabled()) {
     return { ok: true, skipped: true };
   }
 
-  const result = await sendGatewayGroupText(groupJid, message);
+  const result = scheduled
+    ? await sendGatewayGroupText(groupJid, message, scheduled.key, scheduled.canDispatch)
+    : await sendGatewayGroupText(groupJid, message);
   return {
     ok: result.ok,
     skipped: result.skipped,
@@ -1011,8 +1013,18 @@ export function getAdminWaGroupStatus(): { configured: boolean; valid: boolean }
   };
 }
 
-export async function notifyAdminGroup(params: AdminGroupPaymentParams): Promise<WaResult> {
+export interface ScheduledAdminOptions {
+  key: string;
+  messageAt: Date;
+  expectedGroupJid: string;
+  canDispatch: () => boolean;
+}
+
+export async function notifyAdminGroup(params: AdminGroupPaymentParams, scheduled?: ScheduledAdminOptions): Promise<WaResult> {
   const groupJid = process.env.ADMIN_WA_GROUP?.trim();
+  if (scheduled && (!scheduled.canDispatch() || groupJid !== scheduled.expectedGroupJid)) {
+    return { ok: false, error: "Scheduled admin dispatch deferred or destination changed" };
+  }
   if (!groupJid) return { ok: true, skipped: true };
   if (!/^\d+@g\.us$/.test(groupJid)) {
     const result: WaResult = { ok: false, error: "ADMIN_WA_GROUP format tidak valid" };
@@ -1021,7 +1033,7 @@ export async function notifyAdminGroup(params: AdminGroupPaymentParams): Promise
     return result;
   }
 
-  const dedupeKey = [
+  const dedupeKey = scheduled?.key ?? [
     groupJid.trim(),
     params.eventType,
     params.receiptNumber ?? "",
@@ -1042,7 +1054,7 @@ export async function notifyAdminGroup(params: AdminGroupPaymentParams): Promise
     other: "Lainnya",
   };
 
-  const now = new Date().toLocaleString("id-ID", {
+  const now = (scheduled?.messageAt ?? new Date()).toLocaleString("id-ID", {
     timeZone: "Asia/Jakarta",
     day: "2-digit",
     month: "short",
@@ -1112,7 +1124,7 @@ export async function notifyAdminGroup(params: AdminGroupPaymentParams): Promise
     reviewLine +
     payLinkLine;
 
-  const sendPromise = sendGroupMessage(groupJid, message).then(async (result) => {
+  const sendPromise = sendGroupMessage(groupJid, message, scheduled).then(async (result) => {
     await recordAdminGroupDelivery(params, groupJid, result);
 
     // Respons queued dari CST WA Gateway berarti pesan sudah diterima oleh

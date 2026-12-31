@@ -218,6 +218,7 @@ export async function sendGatewayGroupText(
   groupJid: string,
   text: string,
   idempotencyKey?: string,
+  canDispatch?: () => boolean,
 ): Promise<GatewaySendResult> {
   if (!isCstWaGatewayConfigured()) {
     logger.warn("[wa-gateway] CST_WA_GATEWAY_TOKEN belum dikonfigurasi");
@@ -226,6 +227,8 @@ export async function sendGatewayGroupText(
 
   try {
     const groupId = await resolveGatewayGroupId(groupJid);
+    // Group lookup is asynchronous; re-check immediately before POST.
+    if (canDispatch && !canDispatch()) return { ok: false, error: "Scheduled admin dispatch deferred until 08:00 WIB" };
     return await sendPayload(
       {
         groupId,

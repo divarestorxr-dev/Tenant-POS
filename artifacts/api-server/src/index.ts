@@ -149,7 +149,17 @@ export async function runMigrationsAndScheduler(): Promise<void> {
     process.env["NODE_ENV"] !== "production" ||
     process.env["RUN_DB_MIGRATIONS_ON_STARTUP"] === "true";
 
-  if (shouldRunMigrations) {
+  const onlyScheduledAdminOutbox =
+    process.env["RUN_SCHEDULED_ADMIN_WA_OUTBOX_MIGRATION_ON_STARTUP"] === "true";
+
+  if (onlyScheduledAdminOutbox) {
+    // The release-specific mode must never silently fall through to the unrestricted loop.
+    if (process.env["RUN_DB_MIGRATIONS_ON_STARTUP"] === "true") {
+      throw new Error("Conflicting migration modes: 0094-only and general startup migration");
+    }
+    const { runScheduledAdminWaOutboxMigration } = await import("@workspace/db");
+    await runScheduledAdminWaOutboxMigration();
+  } else if (shouldRunMigrations) {
     try {
       const { runMigrations, runUsersIdTextMigration } = await import("@workspace/db");
       await runUsersIdTextMigration();

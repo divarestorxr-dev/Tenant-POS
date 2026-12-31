@@ -2,9 +2,12 @@ import { db } from "@workspace/db";
 import { tenantInvoicesTable, tenantsTable, bankMutationsTable, waLogsTable } from "@workspace/db/schema";
 import { and, inArray, isNull, eq, sql } from "drizzle-orm";
 import { createAllInvoicesForBooking, countContractBillingPeriods } from "./auto-invoice";
-import { sendInvoiceNotification, sendOverdueReminder, sendDueReminder, getAdminNotifyPhones, getSiteCompanyName, notifyAdminGroup } from "./whatsapp";
+import { sendInvoiceNotification, sendOverdueReminder, sendDueReminder, getAdminNotifyPhones, getSiteCompanyName } from "./whatsapp";
 import { logger } from "./logger";
 import { getBaseUrl } from "./app-url";
+import { enqueueScheduledAdminGroup, drainScheduledAdminGroups } from "./scheduled-admin-outbox";
+import { isScheduledWaTime } from "./scheduled-wa-time";
+export { isScheduledWaTime } from "./scheduled-wa-time";
 import { getBackgroundWorkMode, type BackgroundWorkMode } from "./background-work-policy";
 
 let _started = false;
@@ -12,6 +15,12 @@ let _started = false;
 // Jam eksekusi scheduler (dalam WIB = UTC+7, diperhitungkan sbg UTC)
 // Eksekusi rutin sekali sehari pukul 08:00 WIB (01:00 UTC).
 const SCHEDULE_HOURS_UTC = [1];
+
+function deferScheduledWaBefore08(now = new Date()): boolean {
+  if (isScheduledWaTime(now)) return false;
+  logger.info("[scheduler] WA ditunda sampai 08:00 WIB; claim tetap utuh");
+  return true;
+}
 
 let _lastRunDateKey = ""; // format: "YYYY-MM-DD-HH"
 
@@ -144,6 +153,9 @@ async function runAllChecks(label: string, includeOverdue = true): Promise<void>
       return 0;
     });
 
+    // Drain previously deferred admin events before new notifications.
+    await drainScheduledAdminGroups().catch((err) => logger.error({ err }, "[scheduler] Deferred admin outbox drain failed"));
+
     // 2. Kirim notifikasi WA secara paralel
     const [invoicesSent, dueResult, overdueSent] = await Promise.all([
       runInvoiceNotificationCheck().catch((err) => {
@@ -219,7 +231,7 @@ export function startOverdueScheduler(): void {
       const wibMs = 7 * 60 * 60 * 1000;
       const nowWib = new Date(now.getTime() + wibMs);
       const hourWib = nowWib.getUTCHours();
-      if (hourWib >= 8) {
+      if (isScheduledWaTime(now)) {
         logger.info(
           { hourWib },
           "[scheduler] Startup setelah jadwal 08:00 WIB — menjalankan catch-up harian...",
@@ -258,6 +270,8 @@ export function startOverdueScheduler(): void {
       } catch (err) {
         logger.warn({ err }, "[scheduler] Cron blast gagal");
       }
+    } else if (isScheduledWaTime(now) && !_blastStatus.isRunning) {
+      await drainScheduledAdminGroups().catch((err) => logger.error({ err }, "[scheduler] Deferred admin outbox drain failed"));
     }
   }, 5 * 60 * 1000); // setiap 5 menit
 
@@ -385,6 +399,7 @@ async function runMonthlyInvoiceGeneration(): Promise<number> {
  * akan dikirim sekarang.
  */
 export async function runInvoiceNotificationCheck(): Promise<number> {
+  if (deferScheduledWaBefore08()) return 0;
   logger.info("[scheduler] Menjalankan cek kirim tagihan awal periode...");
 
   const invoices = await db
@@ -422,6 +437,7 @@ export async function runInvoiceNotificationCheck(): Promise<number> {
 
   for (const invoice of invoices) {
     const now = new Date();
+    if (deferScheduledWaBefore08(now)) break;
 
     // Atomic claim: UPDATE hanya jika invoiceNotifiedAt masih NULL.
     // Jika proses lain sudah claim (multi-instance atau restart bersamaan),
@@ -465,6 +481,11 @@ export async function runInvoiceNotificationCheck(): Promise<number> {
     const paymentLink = await buildPaymentLink(invoice.paymentToken);
 
     try {
+      // A slow query must not let a previous day's run dispatch after midnight.
+      if (deferScheduledWaBefore08()) {
+        await releaseInvoiceNotificationClaim(invoice.id, now);
+        break;
+      }
       const result = await sendInvoiceNotification({
         ownerName: invoice.ownerName,
         businessName: invoice.businessName,
@@ -500,7 +521,7 @@ export async function runInvoiceNotificationCheck(): Promise<number> {
         }
 
         sent++;
-        await notifyAdminGroup({
+        await enqueueScheduledAdminGroup({
           eventType: "invoice_sent",
           businessName: invoice.businessName,
           ownerName: invoice.ownerName,
@@ -513,8 +534,8 @@ export async function runInvoiceNotificationCheck(): Promise<number> {
           siteId: invoice.siteId,
           tenantId: invoice.tenantId,
           invoiceId: invoice.id,
-        }).catch((err) =>
-          logger.warn({ err, invoiceId: invoice.id }, "[scheduler] Notifikasi group admin gagal"),
+        }, now).catch((err) =>
+          logger.error({ err, invoiceId: invoice.id }, "[scheduler] Admin outbox persistence failed; tenant claim retained"),
         );
       } else {
         await recordSchedulerWa({
@@ -564,6 +585,7 @@ export async function runInvoiceNotificationCheck(): Promise<number> {
  */
 export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: number; h1: number }> {
   const nowUtc = new Date();
+  if (deferScheduledWaBefore08(nowUtc)) return { h7: 0, h3: 0, h1: 0 };
   const wibMs = 7 * 60 * 60 * 1000;
   const nowWib = new Date(nowUtc.getTime() + wibMs);
   const yearWib = nowWib.getUTCFullYear();
@@ -614,6 +636,7 @@ export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: 
   const counts = { h7: 0, h3: 0, h1: 0 };
 
   for (const invoice of invoices) {
+    if (deferScheduledWaBefore08()) break;
     const dueDate = invoice.dueDate ? new Date(invoice.dueDate + "T00:00:00Z") : null;
     if (!dueDate) continue;
 
@@ -664,6 +687,11 @@ export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: 
     const paymentLink = await buildPaymentLink(invoice.paymentToken);
 
     try {
+      // A slow query must not let a previous day's run dispatch after midnight.
+      if (deferScheduledWaBefore08()) {
+        await releasePaymentReminderClaim(invoice.id, claimedAt);
+        break;
+      }
       const result = await sendDueReminder({
         ownerName: invoice.ownerName,
         businessName: invoice.businessName,
@@ -699,7 +727,7 @@ export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: 
         if (daysUntilDue === 3) counts.h3++;
         if (daysUntilDue === 1) counts.h1++;
 
-        await notifyAdminGroup({
+        await enqueueScheduledAdminGroup({
           eventType: "reminder",
           businessName: invoice.businessName,
           ownerName: invoice.ownerName,
@@ -712,8 +740,8 @@ export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: 
           siteId: invoice.siteId,
           tenantId: invoice.tenantId,
           invoiceId: invoice.id,
-        }).catch((err) =>
-          logger.warn({ err, invoiceId: invoice.id }, "[scheduler] Notifikasi group admin gagal"),
+        }, claimedAt).catch((err) =>
+          logger.error({ err, invoiceId: invoice.id }, "[scheduler] Admin outbox persistence failed; tenant claim retained"),
         );
       } else {
         await recordSchedulerWa({
@@ -753,6 +781,7 @@ export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: 
 // ─── Overdue Reminder (sudah melewati jatuh tempo) ───────────────────────────
 
 export async function runOverdueCheck(): Promise<number> {
+  if (deferScheduledWaBefore08()) return 0;
   logger.info("[scheduler] Menjalankan cek invoice jatuh tempo...");
 
   const overdueInvoices = await db
@@ -803,6 +832,7 @@ export async function runOverdueCheck(): Promise<number> {
 
   for (const invoice of overdueInvoices) {
     const claimedAt = new Date();
+    if (deferScheduledWaBefore08(claimedAt)) break;
     const claimed = await db
       .update(tenantInvoicesTable)
       .set({
@@ -847,6 +877,11 @@ export async function runOverdueCheck(): Promise<number> {
     const paymentLink = await buildPaymentLink(invoice.paymentToken);
 
     try {
+      // A slow query must not let a previous day's run dispatch after midnight.
+      if (deferScheduledWaBefore08()) {
+        await releaseOverdueReminderClaim(invoice.id, claimedAt);
+        break;
+      }
       const result = await sendOverdueReminder({
         ownerName: invoice.ownerName,
         businessName: invoice.businessName,
@@ -877,7 +912,7 @@ export async function runOverdueCheck(): Promise<number> {
         }
 
         sent++;
-        await notifyAdminGroup({
+        await enqueueScheduledAdminGroup({
           eventType: "overdue",
           ownerName: invoice.ownerName,
           businessName: invoice.businessName,
@@ -888,8 +923,8 @@ export async function runOverdueCheck(): Promise<number> {
           siteId: invoice.siteId,
           tenantId: invoice.tenantId,
           invoiceId: invoice.id,
-        }).catch((err) =>
-          logger.warn({ err, invoiceId: invoice.id }, "[scheduler] Notifikasi group admin gagal"),
+        }, claimedAt).catch((err) =>
+          logger.error({ err, invoiceId: invoice.id }, "[scheduler] Admin outbox persistence failed; tenant claim retained"),
         );
       } else {
         await recordSchedulerWa({
