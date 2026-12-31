@@ -3979,3 +3979,78 @@ ALTER TABLE scheduled_admin_wa_outbox ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON scheduled_admin_wa_outbox FROM PUBLIC;
   `.trim(),
 });
+
+
+// Release-specific entrypoint. Never invoke the general migration loop here.
+export async function runScheduledAdminWaOutboxMigration(): Promise<void> {
+  const migrationName = "0094_scheduled_admin_wa_outbox";
+  const migration = MIGRATIONS.find((entry) => entry.name === migrationName);
+  if (!migration) throw new Error("Scheduled admin outbox migration is missing");
+  const client = new pg.Client({ ...dbConfig.parsed, ssl: dbConfig.ssl });
+  await client.connect();
+  try {
+    await client.query("BEGIN");
+    try {
+      // Transaction poolers preserve LOCAL settings only for this transaction.
+      await client.query("SET LOCAL search_path TO public");
+      await client.query("SET LOCAL lock_timeout TO '5s'");
+      await client.query("SET LOCAL statement_timeout TO '30s'");
+      await client.query("SELECT pg_advisory_xact_lock(940094)");
+      // An existing ledger is mandatory; never reset or bootstrap it.
+      const recorded = await client.query(
+        "SELECT 1 FROM public.schema_migrations WHERE name = $1",
+        [migrationName],
+      );
+      if (!recorded.rowCount) {
+        await client.query(migration.sql);
+      }
+      const verified = await client.query<{ ready: boolean }>(`
+        SELECT COALESCE((
+          SELECT c.relrowsecurity
+            AND pg_get_userbyid(c.relowner) = current_user
+            AND NOT EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid)
+            AND NOT EXISTS (
+              SELECT 1 FROM aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) a
+              WHERE a.grantee = 0
+            )
+            AND EXISTS (
+              SELECT 1 FROM pg_index i
+              JOIN pg_class idx ON idx.oid = i.indexrelid
+              WHERE i.indrelid = c.oid AND idx.relname = 'idx_scheduled_admin_wa_pending'
+                AND i.indisvalid AND i.indpred IS NOT NULL
+            )
+            AND EXISTS (
+              SELECT 1 FROM pg_constraint k
+              WHERE k.conrelid = c.oid AND k.contype = 'p'
+            )
+            AND EXISTS (
+              SELECT 1 FROM pg_constraint k
+              WHERE k.conrelid = c.oid AND k.contype = 'f'
+                AND k.confrelid = 'public.tenant_invoices'::regclass AND k.confdeltype = 'c'
+            )
+            AND (
+              SELECT COUNT(*) FROM pg_attribute a
+              WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                AND a.attname IN ('event_key','invoice_id','group_jid','payload',
+                  'created_at','message_at','lease_until','accepted_at')
+            ) = 8
+          FROM pg_class c
+          WHERE c.oid = to_regclass('public.scheduled_admin_wa_outbox')
+        ), false) AS ready
+      `);
+      if (verified.rows[0]?.ready !== true) {
+        throw new Error("Scheduled admin outbox verification failed");
+      }
+      if (!recorded.rowCount) {
+        await client.query("INSERT INTO public.schema_migrations (name) VALUES ($1)", [migrationName]);
+      }
+      await client.query("COMMIT");
+      console.log("[migrate] 0094 scheduled admin outbox verified; no other migrations executed");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    }
+  } finally {
+    await client.end();
+  }
+}
