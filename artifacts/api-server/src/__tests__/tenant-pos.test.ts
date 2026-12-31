@@ -153,10 +153,10 @@ describe("Fase 4 — POS Pembayaran", () => {
 
     it("kartu POS memisahkan tagihan bulan ini, tunggakan lama, dan future invoice", async () => {
       const tenant = await createTestTenant();
-      const now = new Date();
-      const year = now.getUTCFullYear();
-      const month = String(now.getUTCMonth() + 1).padStart(2, "0");
-      const currentStart = `${year}-${month}-01`;
+      // Match the application's business month, including Jakarta New Year
+      // while the CI host is still on the previous UTC date.
+      const todayJakarta = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Jakarta" });
+      const currentStart = `${todayJakarta.slice(0, 7)}-01`;
 
       await createTestInvoice(tenant.id, undefined, {
         periodStart: currentStart,
