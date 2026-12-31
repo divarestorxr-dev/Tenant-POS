@@ -305,8 +305,7 @@ describe("daily reminder periode aktif", () => {
     if (tenantIds.length > 0) {
       await db.delete(waLogsTable).where(inArray(waLogsTable.tenantId, tenantIds)).catch(() => {});
     }
-    await cleanupTestData(tenantIds);
-    vi.useRealTimers();
+    try { await cleanupTestData(tenantIds); } finally { vi.useRealTimers(); vi.unstubAllEnvs(); }
   });
 
   it("mengirim reminder harian sebelum jatuh tempo dan tidak dobel di hari yang sama", async () => {

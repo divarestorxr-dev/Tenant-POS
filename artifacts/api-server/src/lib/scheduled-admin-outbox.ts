@@ -37,6 +37,7 @@ async function dispatchOne(key: string): Promise<void> {
       expectedGroupJid: row.groupJid,
       canDispatch: isScheduledWaTime,
     });
+    if (!result.ok || result.skipped) logger.warn({ key }, "[scheduler] Admin event remains pending");
     if (result.ok && !result.skipped) {
       // Gateway's durable queued/duplicate response counts as accepted, not delivered.
       // Retain key tombstone; discard payload after acceptance.
