@@ -46,6 +46,7 @@ export * from "./schema";
 export {
   BANK_COA_RULE_SEED_SQL,
   runMigrations,
+  runScheduledAdminWaOutboxMigration,
   runUsersIdTextMigration,
 } from "./migrator";
 export { dbConfig } from "./config";

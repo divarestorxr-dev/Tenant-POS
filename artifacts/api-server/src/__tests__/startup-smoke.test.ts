@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   runUsersIdTextMigration: vi.fn(),
   runMigrations: vi.fn(),
+  runScheduledAdminWaOutboxMigration: vi.fn(),
   poolQuery: vi.fn(),
   startOverdueScheduler: vi.fn(),
   startSheetSyncScheduler: vi.fn(),
@@ -15,6 +16,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@workspace/db", () => ({
   runUsersIdTextMigration: mocks.runUsersIdTextMigration,
   runMigrations: mocks.runMigrations,
+  runScheduledAdminWaOutboxMigration: mocks.runScheduledAdminWaOutboxMigration,
   pool: {
     query: mocks.poolQuery,
   },
@@ -53,7 +55,38 @@ describe("startup migration failure smoke", () => {
     vi.clearAllMocks();
     mocks.runUsersIdTextMigration.mockResolvedValue(undefined);
     mocks.runMigrations.mockResolvedValue(undefined);
+    mocks.runScheduledAdminWaOutboxMigration.mockResolvedValue(undefined);
     mocks.poolQuery.mockResolvedValue({ rows: [{ ok: 1 }] });
+  });
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("selects only migration 0094 on explicitly enabled startup", async () => {
+    vi.stubEnv("RUN_SCHEDULED_ADMIN_WA_OUTBOX_MIGRATION_ON_STARTUP", "true");
+    vi.stubEnv("RUN_DB_MIGRATIONS_ON_STARTUP", "false");
+    await runMigrationsAndScheduler();
+    expect(mocks.runScheduledAdminWaOutboxMigration).toHaveBeenCalledTimes(1);
+    expect(mocks.runUsersIdTextMigration).not.toHaveBeenCalled();
+    expect(mocks.runMigrations).not.toHaveBeenCalled();
+    expect(mocks.startOverdueScheduler).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects combined migration modes before any migration or worker", async () => {
+    vi.stubEnv("RUN_SCHEDULED_ADMIN_WA_OUTBOX_MIGRATION_ON_STARTUP", "true");
+    vi.stubEnv("RUN_DB_MIGRATIONS_ON_STARTUP", "true");
+    await expect(runMigrationsAndScheduler()).rejects.toThrow("Conflicting migration modes");
+    expect(mocks.runScheduledAdminWaOutboxMigration).not.toHaveBeenCalled();
+    expect(mocks.runMigrations).not.toHaveBeenCalled();
+    expect(mocks.startOverdueScheduler).not.toHaveBeenCalled();
+  });
+
+  it("does not start workers or fall through to generic migration on 0094 failure", async () => {
+    vi.stubEnv("RUN_SCHEDULED_ADMIN_WA_OUTBOX_MIGRATION_ON_STARTUP", "true");
+    vi.stubEnv("RUN_DB_MIGRATIONS_ON_STARTUP", "false");
+    mocks.runScheduledAdminWaOutboxMigration.mockRejectedValueOnce(new Error("forced targeted failure"));
+    await expect(runMigrationsAndScheduler()).rejects.toThrow("forced targeted failure");
+    expect(mocks.runMigrations).not.toHaveBeenCalled();
+    expect(mocks.startOverdueScheduler).not.toHaveBeenCalled();
   });
 
   it("tetap menyalakan scheduler overdue dan sheet sync saat users-id migration gagal", async () => {

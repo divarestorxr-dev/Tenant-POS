@@ -2,9 +2,12 @@ import { db } from "@workspace/db";
 import { tenantInvoicesTable, tenantsTable, bankMutationsTable, waLogsTable } from "@workspace/db/schema";
 import { and, inArray, isNull, eq, sql } from "drizzle-orm";
 import { createAllInvoicesForBooking, countContractBillingPeriods } from "./auto-invoice";
-import { sendInvoiceNotification, sendOverdueReminder, sendDueReminder, getAdminNotifyPhones, getSiteCompanyName, notifyAdminGroup } from "./whatsapp";
+import { sendInvoiceNotification, sendOverdueReminder, sendDueReminder, getAdminNotifyPhones, getSiteCompanyName } from "./whatsapp";
 import { logger } from "./logger";
 import { getBaseUrl } from "./app-url";
+import { enqueueScheduledAdminGroup, drainScheduledAdminGroups } from "./scheduled-admin-outbox";
+import { isScheduledWaTime } from "./scheduled-wa-time";
+export { isScheduledWaTime } from "./scheduled-wa-time";
 import { getBackgroundWorkMode, type BackgroundWorkMode } from "./background-work-policy";
 
 let _started = false;
@@ -12,11 +15,6 @@ let _started = false;
 // Jam eksekusi scheduler (dalam WIB = UTC+7, diperhitungkan sbg UTC)
 // Eksekusi rutin sekali sehari pukul 08:00 WIB (01:00 UTC).
 const SCHEDULE_HOURS_UTC = [1];
-
-/** Earliest dispatch time in Asia/Jakarta (UTC+7), independent of server TZ. */
-export function isScheduledWaTime(now = new Date()): boolean {
-  return (now.getUTCHours() + 7) % 24 >= 8;
-}
 
 function deferScheduledWaBefore08(now = new Date()): boolean {
   if (isScheduledWaTime(now)) return false;
@@ -155,6 +153,9 @@ async function runAllChecks(label: string, includeOverdue = true): Promise<void>
       return 0;
     });
 
+    // Drain previously deferred admin events before new notifications.
+    await drainScheduledAdminGroups().catch((err) => logger.error({ err }, "[scheduler] Deferred admin outbox drain failed"));
+
     // 2. Kirim notifikasi WA secara paralel
     const [invoicesSent, dueResult, overdueSent] = await Promise.all([
       runInvoiceNotificationCheck().catch((err) => {
@@ -269,6 +270,8 @@ export function startOverdueScheduler(): void {
       } catch (err) {
         logger.warn({ err }, "[scheduler] Cron blast gagal");
       }
+    } else if (isScheduledWaTime(now) && !_blastStatus.isRunning) {
+      await drainScheduledAdminGroups().catch((err) => logger.error({ err }, "[scheduler] Deferred admin outbox drain failed"));
     }
   }, 5 * 60 * 1000); // setiap 5 menit
 
@@ -518,7 +521,7 @@ export async function runInvoiceNotificationCheck(): Promise<number> {
         }
 
         sent++;
-        await notifyAdminGroup({
+        await enqueueScheduledAdminGroup({
           eventType: "invoice_sent",
           businessName: invoice.businessName,
           ownerName: invoice.ownerName,
@@ -531,8 +534,8 @@ export async function runInvoiceNotificationCheck(): Promise<number> {
           siteId: invoice.siteId,
           tenantId: invoice.tenantId,
           invoiceId: invoice.id,
-        }).catch((err) =>
-          logger.warn({ err, invoiceId: invoice.id }, "[scheduler] Notifikasi group admin gagal"),
+        }, now).catch((err) =>
+          logger.error({ err, invoiceId: invoice.id }, "[scheduler] Admin outbox persistence failed; tenant claim retained"),
         );
       } else {
         await recordSchedulerWa({
@@ -724,7 +727,7 @@ export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: 
         if (daysUntilDue === 3) counts.h3++;
         if (daysUntilDue === 1) counts.h1++;
 
-        await notifyAdminGroup({
+        await enqueueScheduledAdminGroup({
           eventType: "reminder",
           businessName: invoice.businessName,
           ownerName: invoice.ownerName,
@@ -737,8 +740,8 @@ export async function runMonthlyDailyReminderCheck(): Promise<{ h7: number; h3: 
           siteId: invoice.siteId,
           tenantId: invoice.tenantId,
           invoiceId: invoice.id,
-        }).catch((err) =>
-          logger.warn({ err, invoiceId: invoice.id }, "[scheduler] Notifikasi group admin gagal"),
+        }, claimedAt).catch((err) =>
+          logger.error({ err, invoiceId: invoice.id }, "[scheduler] Admin outbox persistence failed; tenant claim retained"),
         );
       } else {
         await recordSchedulerWa({
@@ -909,7 +912,7 @@ export async function runOverdueCheck(): Promise<number> {
         }
 
         sent++;
-        await notifyAdminGroup({
+        await enqueueScheduledAdminGroup({
           eventType: "overdue",
           ownerName: invoice.ownerName,
           businessName: invoice.businessName,
@@ -920,8 +923,8 @@ export async function runOverdueCheck(): Promise<number> {
           siteId: invoice.siteId,
           tenantId: invoice.tenantId,
           invoiceId: invoice.id,
-        }).catch((err) =>
-          logger.warn({ err, invoiceId: invoice.id }, "[scheduler] Notifikasi group admin gagal"),
+        }, claimedAt).catch((err) =>
+          logger.error({ err, invoiceId: invoice.id }, "[scheduler] Admin outbox persistence failed; tenant claim retained"),
         );
       } else {
         await recordSchedulerWa({
