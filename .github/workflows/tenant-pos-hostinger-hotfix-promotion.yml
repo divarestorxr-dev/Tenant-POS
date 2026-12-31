@@ -26,11 +26,11 @@ jobs:
           python3 - <<'PY'
           import hashlib, json, os, subprocess, urllib.parse, urllib.request, tempfile, zipfile, base64
           repo = 'divarestorxr-dev/Tenant-POS'
-          candidate = 'de49f4e3ee1842a0b2ad676c4d757f2ccd092877'
+          candidate = 'b9705c87dcf9bbef639070ae10dda66ed05f47ab'
           baseline = '3687c6da4c17c23583150ae2e1cba4296602394f'
           control = 'release-control/tenant-pos-hotfix-2f08b54'
-          artifact_id = 18337475516
-          digest = '2fc61968d06523bcc938f18060fed1e7f99dee2b39d34955bcf70d6b7b70c820'
+          artifact_id = 18363688170
+          digest = '54c39b27d2238bac7322403bec194160a329d53601f0c3671f2b5d891273fe28'
           api = 'https://api.github.com/repos/' + repo
           token = os.environ['GH_TOKEN']
           def require(ok, label):
@@ -85,18 +85,20 @@ jobs:
           require(bool(candidate_votes) and candidate_votes[-1]['state']=='APPROVED' and candidate_votes[-1]['commit_id']==candidate, 'independent review of scheduler candidate')
           require(branch('release-candidate/tenant-wa-0800-20261231')['commit']['sha']==candidate, 'candidate reference unchanged')
           a=compare(baseline,candidate)
-          require(a['ahead_by']==3 and a['behind_by']==0, 'exact deployed baseline ancestry')
-          require(delta(a)==sorted((("artifacts/api-server/src/__tests__/overdue-scheduler.test.ts","modified",162,7),("artifacts/api-server/src/__tests__/whatsapp-gateway-client.test.ts","modified",16,0),("artifacts/api-server/src/lib/overdue-scheduler.ts","modified",46,11),("artifacts/api-server/src/lib/scheduled-admin-outbox.ts","added",65,0),("artifacts/api-server/src/lib/scheduled-wa-time.ts","added",7,0),("artifacts/api-server/src/lib/whatsapp-gateway-client.ts","modified",3,0),("artifacts/api-server/src/lib/whatsapp.ts","modified",18,6),("lib/db/src/migrator.ts","modified",21,0),("lib/db/src/schema/index.ts","modified",2,0),("lib/db/src/schema/scheduled-admin-wa-outbox.ts","added",13,0))), 'exact scheduler and dedicated outbox delta')
-          for evidence_sha, evidence_path in [('d27387ca4d217d0de49819de31eab67ab70abd50','.github/workflows/tenant111-candidate-artifact-evidence.yml'),('48315556901b3a5f05090751b2e6a15b67ddfccc','.github/workflows/tenant111-artifact-runtime-smoke.yml')]:
+          require(a['ahead_by']==6 and a['behind_by']==0, 'exact deployed baseline ancestry')
+          require(delta(a)==sorted((("artifacts/api-server/src/__tests__/overdue-scheduler.test.ts","modified",165,7),("artifacts/api-server/src/__tests__/scheduled-admin-outbox-migration.test.ts","added",33,0),("artifacts/api-server/src/__tests__/startup-smoke.test.ts","modified",34,1),("artifacts/api-server/src/__tests__/tenant-pos.test.ts","modified",4,4),("artifacts/api-server/src/__tests__/whatsapp-gateway-client.test.ts","modified",16,0),("artifacts/api-server/src/index.ts","modified",11,1),("artifacts/api-server/src/lib/overdue-scheduler.ts","modified",46,11),("artifacts/api-server/src/lib/scheduled-admin-outbox.ts","added",65,0),("artifacts/api-server/src/lib/scheduled-wa-time.ts","added",7,0),("artifacts/api-server/src/lib/whatsapp-gateway-client.ts","modified",3,0),("artifacts/api-server/src/lib/whatsapp.ts","modified",18,6),("lib/db/src/index.ts","modified",1,0),("lib/db/src/migrator.ts","modified",96,0),("lib/db/src/schema/index.ts","modified",2,0),("lib/db/src/schema/scheduled-admin-wa-outbox.ts","added",13,0))), 'exact scheduler, 0094-only migration and regression fixture delta')
+          for evidence_sha, evidence_path in [('8f5a2d67303c9a34d3e28271f709290aae6c11de','.github/workflows/tenant111-candidate-artifact-evidence.yml'),('e1ba8cfa2a0945447482c5401f477e4a68f6e845','.github/workflows/tenant111-artifact-runtime-smoke.yml')]:
               c=compare(candidate,evidence_sha)
               require(c['ahead_by']==1 and c['behind_by']==0 and [f['filename'] for f in c['files']]==[evidence_path], 'evidence workflow exact candidate ancestry')
               source=base64.b64decode(get('/contents/'+evidence_path+'?ref='+evidence_sha)['content']).decode()
               require('ref: '+candidate in source and 'git rev-parse HEAD' in source, 'evidence checkout pinned')
-          for rid,sha,name,event in [(52982210147,candidate,'Release Gate','push'),(52982220824,candidate,'Release Gate','pull_request'),(52982220798,candidate,'Tenant-POS DEV E2E Regression','pull_request'),(52982303514,'d27387ca4d217d0de49819de31eab67ab70abd50','Tenant 111 candidate artifact evidence','push'),(52982564795,'48315556901b3a5f05090751b2e6a15b67ddfccc','Tenant 111 exact artifact runtime smoke','push')]:
+              if evidence_path.endswith('runtime-smoke.yml'):
+                  require('RUN_SCHEDULED_ADMIN_WA_OUTBOX_MIGRATION_ON_STARTUP=true' in source and 'RUN_DB_MIGRATIONS_ON_STARTUP=false' in source and 'EXACT_ARTIFACT_0094_ONLY_MIGRATION=PASS' in source, 'runtime checks exact targeted 0094 migration')
+          for rid,sha,name,event in [(53049367700,candidate,'Release Gate','push'),(53049374302,candidate,'Release Gate','pull_request'),(53049374287,candidate,'Tenant-POS DEV E2E Regression','pull_request'),(53049404619,'8f5a2d67303c9a34d3e28271f709290aae6c11de','Tenant 111 candidate artifact evidence','push'),(53049535334,'e1ba8cfa2a0945447482c5401f477e4a68f6e845','Tenant 111 exact artifact runtime smoke','push')]:
               r=get('/actions/runs/'+str(rid))
               require(r['head_sha']==sha and r['name']==name and r['event']==event and r['status']=='completed' and r['conclusion']=='success', 'existing successful run '+str(rid))
           art=get('/actions/artifacts/'+str(artifact_id))
-          require(not art['expired'] and art['workflow_run']['id']==52982303514 and art['digest']=='sha256:'+digest, 'exact unexpired artifact metadata')
+          require(not art['expired'] and art['workflow_run']['id']==53049404619 and art['digest']=='sha256:'+digest, 'exact unexpired artifact metadata')
           with tempfile.TemporaryDirectory() as d:
               path=d+'/candidate.zip'
               # curl does not forward Authorization to a different host on redirect.
@@ -105,11 +107,11 @@ jobs:
               require(actual==digest,'immutable artifact archive SHA256')
               with zipfile.ZipFile(path) as z:
                   provenance=z.read('provenance.txt').decode().splitlines()
-                  require(all(x in provenance for x in ['candidate='+candidate,'baseline='+baseline,'run=52982303514','build_NODE_ENV=production','build_ENABLE_DEV_LOGIN=false']), 'correct exact artifact provenance')
+                  require(all(x in provenance for x in ['candidate='+candidate,'baseline='+baseline,'run=53049404619','build_NODE_ENV=production','build_ENABLE_DEV_LOGIN=false']), 'correct exact artifact provenance')
           comments=pages('/issues/111/comments?per_page=100')
           require(any(c['user']['id']==343530799 and c['author_association']=='OWNER' and all(x in c['body'] for x in ['Owner authorization',candidate,str(artifact_id),digest,'after independent Travelintrips review','Promotion Gate PASS']) for c in comments), 'Owner exact candidate authorization')
           require(pr['user']['id']==343530799 and candidate_pr['user']['id']==343530799 and os.environ['GITHUB_ACTOR'].casefold()!='travelintrips', 'distinct submitter and reviewer')
           print('HOTFIX_EVIDENCE_ACCEPTANCE=PASS')
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
-              f.write('## Hotfix evidence acceptance PASS\nCandidate: `'+candidate+'`\n\nArtifact: `'+str(artifact_id)+'`\n\nHistorical protected branches retained with identical environment reviewer/no-bypass rules. Re-run only the same protected merge run; no standalone dispatch. This is evidence acceptance only. The existing DEV-first gate is unchanged. This job has no deployment credentials and makes no production changes. Official release execution still requires the authorized protected deployment entrypoint and active PROD baseline verification.\n')
+              f.write('## Hotfix evidence acceptance PASS\nCandidate: `'+candidate+'`\n\nArtifact: `'+str(artifact_id)+'`\n\nHistorical protected branches retained with identical environment reviewer/no-bypass rules. Re-run only the same protected merge run; no standalone dispatch. This is evidence acceptance only. The existing DEV-first gate is unchanged. This job has no deployment credentials and makes no production changes. Official release execution still requires the authorized protected deployment entrypoint and active PROD baseline verification. Use only RUN_SCHEDULED_ADMIN_WA_OUTBOX_MIGRATION_ON_STARTUP=true and RUN_DB_MIGRATIONS_ON_STARTUP=false for the approved release; verify 0094 and confirm the three other unrecorded migrations remain untouched. Do not deploy if migration or scheduler readiness fails.\n')
           PY
